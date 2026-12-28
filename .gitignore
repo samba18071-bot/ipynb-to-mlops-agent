@@ -1,0 +1,11 @@
+.env
+.env.*
+!.env.example
+workspaces/
+__pycache__/
+*.pyc
+.pytest_cache/
+mlruns/
+*.db
+*.zip
+.DS_Store

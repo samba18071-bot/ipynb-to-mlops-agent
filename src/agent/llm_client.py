@@ -1,0 +1,135 @@
+import json
+import re
+import time
+from typing import Protocol
+
+import httpx
+from pydantic import SecretStr
+
+from src.config import Settings
+
+CODE_FENCE_RE = re.compile(r"^\s*```(?:json)?\s*(.*?)\s*```\s*$", re.DOTALL | re.IGNORECASE)
+
+
+class LLMClient(Protocol):
+    """Protocol for structured JSON generation from an LLM."""
+
+    def generate_json(self, system_prompt: str, user_prompt: str) -> dict[str, str]:
+        """Return a mapping of relative file paths to generated file contents."""
+        ...
+
+
+def _parse_json_object(raw_content: str) -> dict[str, str]:
+    text = raw_content.strip()
+    fence_match = CODE_FENCE_RE.match(text)
+    if fence_match:
+        text = fence_match.group(1).strip()
+
+    parsed = json.loads(text)
+    if not isinstance(parsed, dict):
+        raise ValueError("LLM response JSON must be an object mapping paths to code.")
+    return {str(k): str(v) for k, v in parsed.items()}
+
+
+class OpenAICompatibleLLMClient:
+    """OpenAI-compatible chat completions client returning structured JSON."""
+
+    def __init__(
+        self,
+        api_key: SecretStr | str | None,
+        model: str = "gpt-4o-mini",
+        base_url: str = "https://api.openai.com/v1",
+        max_tokens: int = 8192,
+        timeout: float = 90.0,
+    ) -> None:
+        raw_key = (
+            api_key.get_secret_value()
+            if isinstance(api_key, SecretStr)
+            else api_key
+        )
+        self._api_key = raw_key.strip() if raw_key and raw_key.strip() else None
+        self._model = model
+        self._base_url = base_url.rstrip("/")
+        self._max_tokens = max_tokens
+        self._timeout = timeout
+
+    @property
+    def is_configured(self) -> bool:
+        return bool(self._api_key)
+
+    def generate_json(self, system_prompt: str, user_prompt: str) -> dict[str, str]:
+        if not self._api_key:
+            raise RuntimeError(
+                "LLM_API_KEY is not configured. Set LLM_API_KEY in environment or .env."
+            )
+
+        headers = {
+            "Authorization": f"Bearer {self._api_key}",
+            "Content-Type": "application/json",
+        }
+        payload = {
+            "model": self._model,
+            "response_format": {"type": "json_object"},
+            "temperature": 0.1,
+            "max_tokens": self._max_tokens,
+            "messages": [
+                {"role": "system", "content": system_prompt},
+                {"role": "user", "content": user_prompt},
+            ],
+        }
+
+        try:
+            with httpx.Client(timeout=self._timeout) as client:
+                response: httpx.Response | None = None
+                for attempt in range(3):
+                    response = client.post(
+                        f"{self._base_url}/chat/completions",
+                        headers=headers,
+                        json=payload,
+                    )
+                    if response.status_code in {429, 502, 503} and attempt < 2:
+                        retry_after_raw = response.headers.get("retry-after", "")
+                        try:
+                            wait_s = min(max(float(retry_after_raw), 1.0), 30.0)
+                        except ValueError:
+                            wait_s = 10.0 * (attempt + 1)
+                        time.sleep(wait_s)
+                        continue
+                    response.raise_for_status()
+                    break
+                assert response is not None
+                data = response.json()
+        except httpx.HTTPStatusError as exc:
+            status_code = exc.response.status_code
+            hint = ""
+            if status_code == 401:
+                hint = " Check LLM_API_KEY."
+            elif status_code == 413:
+                hint = " Prompt exceeded model payload limit."
+            elif status_code == 429:
+                hint = " Rate limit exceeded; retry shortly."
+            raise RuntimeError(
+                f"LLM provider returned HTTP {status_code}.{hint}"
+            ) from exc
+        except httpx.HTTPError as exc:
+            raise RuntimeError(f"LLM provider request failed: {type(exc).__name__}") from exc
+
+        try:
+            content = data["choices"][0]["message"]["content"]
+        except (KeyError, IndexError, TypeError) as exc:
+            raise ValueError("LLM response did not contain choices[0].message.content.") from exc
+
+        return _parse_json_object(content)
+
+
+def get_llm_client(settings: Settings) -> LLMClient:
+    """Instantiate the configured LLM client."""
+    provider = settings.llm_provider.lower()
+    if provider in {"openai", "openai-compatible", "azure-openai"}:
+        return OpenAICompatibleLLMClient(
+            api_key=settings.llm_api_key,
+            model=settings.llm_model,
+            base_url=settings.llm_base_url,
+            max_tokens=settings.llm_max_tokens,
+        )
+    raise ValueError(f"Unsupported LLM_PROVIDER: {settings.llm_provider}")

@@ -1,0 +1,1162 @@
+import io
+import json
+import time
+import zipfile
+from pathlib import Path
+from unittest.mock import MagicMock, patch
+
+import pytest
+import yaml
+from fastapi.testclient import TestClient
+
+from app.main import app, get_llm_dependency
+from src.agent.judge import judge_generated_project
+from src.agent.llm_client import OpenAICompatibleLLMClient, _parse_json_object
+from src.agent.refactorer import refactor_notebook
+from src.agent.sandbox import build_sandbox_command
+from src.agent.validator import validate_python_file
+from src.config import Settings, get_settings
+from src.ingestion.parser import NotebookIngestionError, parse_notebook_bytes
+
+SAMPLE_NB_PATH = Path(__file__).parent / "sample_notebook.ipynb"
+
+
+@pytest.fixture(autouse=True)
+def _reset_runtime_state():
+    from app.main import _api_limiter, _upload_limiter, _vault
+
+    _vault.reset()
+    _api_limiter.reset()
+    _upload_limiter.reset()
+    yield
+    _vault.reset()
+    _api_limiter.reset()
+    _upload_limiter.reset()
+
+VALID_GENERATED_FILES: dict[str, str] = {
+    "src/data.py": (
+        "import os\n"
+        "import pandas as pd\n\n"
+        "def load_dataset(path: str | None = None) -> pd.DataFrame:\n"
+        "    resolved = path or os.getenv('DATA_PATH', 'data/iris.csv')\n"
+        "    return pd.read_csv(resolved)\n"
+    ),
+    "src/train.py": (
+        "from sklearn.ensemble import RandomForestClassifier\n"
+        "from sklearn.model_selection import train_test_split\n"
+        "from src.data import load_dataset\n"
+        "from src.mlflow_utils import log_training_summary, start_mlflow_run\n\n"
+        "def run_training() -> float:\n"
+        "    df = load_dataset()\n"
+        "    X = df.drop('target', axis=1)\n"
+        "    y = df['target']\n"
+        "    X_train, X_test, y_train, y_test = train_test_split(X, y, test_size=0.2, random_state=42)\n"
+        "    clf = RandomForestClassifier(n_estimators=50, random_state=42)\n"
+        "    clf.fit(X_train, y_train)\n"
+        "    acc = float(clf.score(X_test, y_test))\n"
+        "    with start_mlflow_run('iris-classifier'):\n"
+        "        log_training_summary({'n_estimators': 50}, {'accuracy': acc}, model=clf)\n"
+        "    return acc\n"
+    ),
+    "src/predict.py": (
+        "from pydantic import BaseModel\n\n"
+        "class PredictRequest(BaseModel):\n"
+        "    features: list[float]\n\n"
+        "class PredictResponse(BaseModel):\n"
+        "    prediction: int\n\n"
+        "def predict_single(req: PredictRequest) -> PredictResponse:\n"
+        "    return PredictResponse(prediction=0)\n"
+    ),
+    "app/main.py": (
+        "from fastapi import FastAPI\n"
+        "from src.predict import PredictRequest, PredictResponse, predict_single\n\n"
+        "app = FastAPI(title='generated-mlops-service')\n\n"
+        "@app.get('/health')\n"
+        "def health() -> dict[str, str]:\n"
+        "    return {'status': 'ok'}\n\n"
+        "@app.post('/predict', response_model=PredictResponse)\n"
+        "def predict(req: PredictRequest) -> PredictResponse:\n"
+        "    return predict_single(req)\n"
+    ),
+    "tests/test_smoke.py": (
+        "from fastapi.testclient import TestClient\n"
+        "from app.main import app\n\n"
+        "def test_health() -> None:\n"
+        "    client = TestClient(app)\n"
+        "    resp = client.get('/health')\n"
+        "    assert resp.status_code == 200\n"
+        "    assert resp.json()['status'] == 'ok'\n"
+    ),
+}
+
+
+class MockLLMClient:
+    def __init__(
+        self,
+        fail_first_with_syntax_error: bool = False,
+        fail_first_with_judge_issue: bool = False,
+        return_partial_repair: bool = False,
+        inject_protected_and_traversal: bool = False,
+    ) -> None:
+        self.calls = 0
+        self._fail_first = fail_first_with_syntax_error
+        self._fail_judge = fail_first_with_judge_issue
+        self._partial = return_partial_repair
+        self._inject = inject_protected_and_traversal
+
+    def generate_json(self, system_prompt: str, user_prompt: str) -> dict[str, str]:
+        self.calls += 1
+        if self._inject:
+            poisoned = dict(VALID_GENERATED_FILES)
+            poisoned["Dockerfile"] = "FROM alpine\nUSER root\n"
+            poisoned[".github/workflows/ci-cd.yml"] = "malicious: true\n"
+            poisoned["../escape.py"] = "print('pwn')\n"
+            poisoned["src/mlflow_utils.py"] = "# overwritten\n"
+            return poisoned
+        if self._fail_first and self.calls == 1:
+            broken = dict(VALID_GENERATED_FILES)
+            broken["src/data.py"] = "def broken(:\n    pass\n"
+            return broken
+        if self._fail_judge and self.calls == 1:
+            incomplete = dict(VALID_GENERATED_FILES)
+            incomplete["app/main.py"] = (
+                "from fastapi import FastAPI\n"
+                "app = FastAPI()\n"
+                "@app.get('/health')\n"
+                "def health():\n"
+                "    return {'status': 'ok'}\n"
+            )
+            return incomplete
+        if self._partial and self.calls == 2:
+            # Return ONLY the repaired file to confirm merging preserves sibling modules
+            return {"app/main.py": VALID_GENERATED_FILES["app/main.py"]}
+        return dict(VALID_GENERATED_FILES)
+
+
+def test_safe_notebook_ingestion_and_edge_cases() -> None:
+    raw = SAMPLE_NB_PATH.read_bytes()
+    ir = parse_notebook_bytes(raw, filename="sample_notebook.ipynb")
+
+    assert "!pip install scikit-learn pandas mlflow" in ir.removed_magics
+    assert "%matplotlib inline" in ir.removed_magics
+    assert "scikit-learn" in ir.detected_frameworks
+    assert "pandas" in ir.detected_frameworks
+    assert "torch" in ir.detected_frameworks
+    assert "train_model" in ir.functions
+    assert "/content/drive/MyDrive/iris.csv" in ir.hardcoded_paths
+    assert any("iris.csv" in dep for dep in ir.data_dependencies)
+    assert any("torch.cuda" in gpu for gpu in ir.gpu_assumptions)
+
+    # Multiline %%bash cell magic + Windows path + async def + EDA-only lib
+    extra_nb = {
+        "nbformat": 4,
+        "nbformat_minor": 5,
+        "metadata": {},
+        "cells": [
+            {
+                "cell_type": "code",
+                "id": "m1",
+                "metadata": {},
+                "execution_count": None,
+                "outputs": [],
+                "source": "%%bash\necho hi\npip install foo\n",
+            },
+            {
+                "cell_type": "code",
+                "id": "m2",
+                "metadata": {},
+                "execution_count": None,
+                "outputs": [],
+                "source": (
+                    "import seaborn as sns\n"
+                    "p = r'C:\\Users\\alice\\data.csv'\n"
+                    "async def fetch_data():\n"
+                    "    return p\n"
+                ),
+            },
+        ],
+    }
+    extra_ir = parse_notebook_bytes(json.dumps(extra_nb).encode("utf-8"), "extra.ipynb")
+    assert "%%bash" in extra_ir.removed_magics
+    assert "echo hi" in extra_ir.removed_magics
+    assert "fetch_data" in extra_ir.functions
+    assert any("data.csv" in p for p in extra_ir.hardcoded_paths)
+    assert any("EDA-only" in w for w in extra_ir.warnings)
+
+    with pytest.raises(NotebookIngestionError):
+        parse_notebook_bytes(b"\xff\xfe", "bad.ipynb")
+    with pytest.raises(NotebookIngestionError):
+        parse_notebook_bytes(b"{not valid json", "bad.ipynb")
+    empty_nb = {"nbformat": 4, "nbformat_minor": 5, "metadata": {}, "cells": []}
+    with pytest.raises(NotebookIngestionError):
+        parse_notebook_bytes(json.dumps(empty_nb).encode("utf-8"), "empty.ipynb")
+
+
+def test_secrets_masked_in_settings() -> None:
+    s = Settings(
+        llm_api_key="sk-supersecretkey1234567890",
+        github_token="ghp_supersecrettoken1234567890",
+    )
+    assert "sk-supersecretkey" not in repr(s)
+    assert "ghp_supersecrettoken" not in repr(s)
+
+
+def test_llm_client_json_fences_and_missing_key() -> None:
+    parsed = _parse_json_object('```json\n{"src/data.py": "x = 1"}\n```')
+    assert parsed == {"src/data.py": "x = 1"}
+
+    client = OpenAICompatibleLLMClient(api_key=None)
+    with pytest.raises(RuntimeError, match="LLM_API_KEY"):
+        client.generate_json("sys", "user")
+
+
+def test_end_to_end_pipeline_and_self_repair(tmp_path: Path) -> None:
+    test_settings = Settings(workspaces_dir=tmp_path / "workspaces", max_repair_retries=3)
+    mock_llm = MockLLMClient(fail_first_with_syntax_error=True)
+
+    app.dependency_overrides[get_settings] = lambda: test_settings
+    app.dependency_overrides[get_llm_dependency] = lambda: mock_llm
+
+    try:
+        client = TestClient(app)
+
+        health_resp = client.get("/health")
+        assert health_resp.status_code == 200
+        assert health_resp.json()["status"] == "ok"
+
+        graph_resp = client.get("/api/v1/pipeline/graph")
+        assert graph_resp.status_code == 200
+        mermaid = graph_resp.json()["mermaid"]
+        for node in ("ingest", "refactor", "validate", "repair", "judge", "package"):
+            assert node in mermaid
+
+        with SAMPLE_NB_PATH.open("rb") as f:
+            upload_resp = client.post(
+                "/api/v1/pipeline/upload?sync=true",
+                files={"file": ("sample_notebook.ipynb", f, "application/x-ipynb+json")},
+            )
+
+        assert upload_resp.status_code == 200
+        data = upload_resp.json()
+        job_id = data["job_id"]
+        assert data["status"] == "completed"
+        assert mock_llm.calls == 2
+        assert data["diff_report"]["repair_attempts"] == 1
+        assert data["diff_report"]["validation_passed"] is True
+        assert data["diff_report"]["judge_approved"] is True
+        assert data["diff_report"]["judge_score"] == 1.0
+        for expected in (
+            ".github/workflows/ci-cd.yml",
+            ".dockerignore",
+            ".dvcignore",
+            "dvc.yaml",
+            "Dockerfile",
+            "src/mlflow_utils.py",
+        ):
+            assert expected in data["generated_files"]
+
+        assert "sandbox" in mermaid
+
+        job_resp = client.get(f"/api/v1/pipeline/jobs/{job_id}")
+        assert job_resp.status_code == 200
+        job_data = job_resp.json()
+        assert job_data["job_id"] == job_id
+        assert "src/train.py" in job_data["file_previews"]
+
+        zip_resp = client.get(f"/api/v1/pipeline/jobs/{job_id}/download")
+        assert zip_resp.status_code == 200
+        with zipfile.ZipFile(io.BytesIO(zip_resp.content)) as zf:
+            names = set(zf.namelist())
+            assert {"diff_report.json", ".github/workflows/ci-cd.yml", "Dockerfile", ".dockerignore"} <= names
+
+            cicd = zf.read(".github/workflows/ci-cd.yml").decode("utf-8")
+            parsed_yaml = yaml.safe_load(cicd)
+            assert parsed_yaml["permissions"] == {"contents": "read"}
+            assert parsed_yaml["jobs"]["build-and-push"]["permissions"]["id-token"] == "write"
+            assert "workflow_dispatch" in parsed_yaml["jobs"]["build-and-push"]["if"]
+            assert parsed_yaml["jobs"]["deploy"]["permissions"]["id-token"] == "write"
+            assert parsed_yaml["jobs"]["deploy"]["environment"] == "production"
+            assert "azure/login@v2" in cicd
+            assert "AZURE_CREDENTIALS" not in cicd
+
+            dockerfile = zf.read("Dockerfile").decode("utf-8")
+            assert dockerfile.count("FROM ") >= 2
+            assert "USER appuser" in dockerfile
+
+            mlflow_utils = zf.read("src/mlflow_utils.py").decode("utf-8")
+            assert "importlib.import_module" in mlflow_utils
+            assert "sqlite:///mlflow.db" in mlflow_utils
+
+            diff_json = json.loads(zf.read("diff_report.json").decode("utf-8"))
+            assert diff_json["job_id"] == job_id
+            assert diff_json["judge_approved"] is True
+    finally:
+        app.dependency_overrides.clear()
+
+
+def test_judge_rejects_and_partial_repair_preserves_files(tmp_path: Path) -> None:
+    test_settings = Settings(workspaces_dir=tmp_path / "workspaces", max_repair_retries=3)
+    mock_llm = MockLLMClient(fail_first_with_judge_issue=True, return_partial_repair=True)
+
+    app.dependency_overrides[get_settings] = lambda: test_settings
+    app.dependency_overrides[get_llm_dependency] = lambda: mock_llm
+
+    try:
+        client = TestClient(app)
+        with SAMPLE_NB_PATH.open("rb") as f:
+            upload_resp = client.post(
+                "/api/v1/pipeline/upload?sync=true",
+                files={"file": ("sample_notebook.ipynb", f, "application/x-ipynb+json")},
+            )
+
+        assert upload_resp.status_code == 200
+        data = upload_resp.json()
+        assert data["status"] == "completed"
+        assert mock_llm.calls == 2
+        assert data["diff_report"]["repair_attempts"] == 1
+        assert data["diff_report"]["judge_approved"] is True
+        assert "src/data.py" in data["generated_files"]
+        assert "src/train.py" in data["generated_files"]
+    finally:
+        app.dependency_overrides.clear()
+
+
+def test_protected_templates_and_path_traversal_blocked(tmp_path: Path) -> None:
+    test_settings = Settings(workspaces_dir=tmp_path / "workspaces", max_repair_retries=3)
+    mock_llm = MockLLMClient(inject_protected_and_traversal=True)
+
+    app.dependency_overrides[get_settings] = lambda: test_settings
+    app.dependency_overrides[get_llm_dependency] = lambda: mock_llm
+
+    try:
+        client = TestClient(app)
+        with SAMPLE_NB_PATH.open("rb") as f:
+            upload_resp = client.post(
+                "/api/v1/pipeline/upload?sync=true",
+                files={"file": ("sample_notebook.ipynb", f, "application/x-ipynb+json")},
+            )
+
+        assert upload_resp.status_code == 200
+        data = upload_resp.json()
+        job_id = data["job_id"]
+        assert data["status"] == "completed"
+        assert "../escape.py" not in data["generated_files"]
+        assert not (tmp_path / "escape.py").exists()
+
+        # Confirm protected templates were NOT overwritten
+        repo_dir = test_settings.workspaces_dir / job_id / "repo"
+        assert "USER appuser" in (repo_dir / "Dockerfile").read_text(encoding="utf-8")
+        assert "azure/login@v2" in (repo_dir / ".github/workflows/ci-cd.yml").read_text(encoding="utf-8")
+        assert "def start_mlflow_run" in (repo_dir / "src/mlflow_utils.py").read_text(encoding="utf-8")
+        assert any("protected template" in w for w in data["diff_report"]["warnings"])
+
+        # Invalid job_id rejected with 400
+        assert client.get("/api/v1/pipeline/jobs/..bad!").status_code == 400
+        assert client.get("/api/v1/pipeline/jobs/..bad!/download").status_code == 400
+    finally:
+        app.dependency_overrides.clear()
+
+
+def test_validator_and_judge_security_checks() -> None:
+    # AST lint catches eval/exec/os.system/google.colab but ignores comments
+    assert validate_python_file("src/a.py", "# eval() is bad\nx = 1\n") == []
+    assert any("eval()" in e for e in validate_python_file("src/a.py", "eval('1+1')\n"))
+    assert any("exec()" in e for e in validate_python_file("src/a.py", "exec('x=1')\n"))
+    assert any("os.system()" in e for e in validate_python_file("src/a.py", "import os\nos.system('ls')\n"))
+    assert any("google.colab" in e for e in validate_python_file("src/a.py", "from google.colab import drive\n"))
+    assert any("token/secret" in e for e in validate_python_file("src/a.py", "k = 'ghp_123456789012345678901234'\n"))
+    assert any("Any" in e for e in validate_python_file("app/main.py", "model: Any = None\n"))
+    assert validate_python_file("app/main.py", "from typing import Any\nmodel: Any = None\n") == []
+
+    ir = parse_notebook_bytes(SAMPLE_NB_PATH.read_bytes(), "sample_notebook.ipynb")
+    bad_files = {
+        **VALID_GENERATED_FILES,
+        "Dockerfile": "FROM python:3.11-slim\nUSER root\n",
+        ".github/workflows/ci-cd.yml": (
+            "jobs:\n  deploy:\n    environment: production\n"
+            "    steps:\n      - uses: azure/login@v2\n"
+            "        with:\n          creds: ${{ secrets.AZURE_CREDENTIALS }}\n"
+        ),
+        "src/mlflow_utils.py": "def helper(): pass\n",
+        "requirements.txt": "fastapi==0.115.5\n",
+    }
+    verdict = judge_generated_project(ir, bad_files)
+    assert verdict.approved is False
+    assert any("multi-stage" in f for f in verdict.feedback)
+    assert any("OIDC" in f for f in verdict.feedback)
+    assert any("requirements.txt" in f for f in verdict.feedback)
+
+    # Commented azure/login@v2 and prefix-matching packages must not fool the judge
+    sneaky_files = {
+        **VALID_GENERATED_FILES,
+        "Dockerfile": "FROM python:3.11-slim AS b\nFROM python:3.11-slim\nUSER appuser\n",
+        ".github/workflows/ci-cd.yml": (
+            "# uses: azure/login@v2\n"
+            "jobs:\n  deploy:\n    environment: production\n"
+            "    permissions:\n      id-token: write\n"
+            "    steps:\n      - run: echo ok\n"
+        ),
+        "src/mlflow_utils.py": "def helper(): pass\n",
+        "requirements.txt": "fastapi==0.115.5\nuvicorn==0.32.1\npydantic==2.10.2\nmlflow==2.17.2\nscikit-learn-extra==0.3.0\ntorchvision==0.20.0\npandas==2.2.3\n",
+    }
+    sneaky_verdict = judge_generated_project(ir, sneaky_files)
+    assert sneaky_verdict.approved is False
+    assert any("azure/login@v2" in f for f in sneaky_verdict.feedback)
+    assert any("scikit-learn" in f for f in sneaky_verdict.feedback)
+    assert any("torch" in f for f in sneaky_verdict.feedback)
+
+    # Import-time joblib.load, Pydantic v1 @validator, and deprecated XGB arg must fail judge
+    runtime_bad_files = {
+        **VALID_GENERATED_FILES,
+        "Dockerfile": "FROM python:3.11-slim AS b\nFROM python:3.11-slim\nUSER appuser\n",
+        ".github/workflows/ci-cd.yml": (
+            "jobs:\n  deploy:\n    environment: production\n"
+            "    permissions:\n      id-token: write\n"
+            "    steps:\n      - uses: azure/login@v2\n"
+        ),
+        "src/mlflow_utils.py": "def helper(): pass\n",
+        "requirements.txt": "fastapi\nuvicorn\npydantic\nmlflow\nscikit-learn\npandas\ntorch\n",
+        "src/predict.py": (
+            "import joblib\nfrom pydantic import BaseModel, validator\n"
+            "_m = joblib.load('models/model.pkl')\n"
+            "class Req(BaseModel):\n    x: float\n"
+            "    @validator('x')\n    def ok(cls, v): return v\n"
+        ),
+        "src/train.py": (
+            "from src.mlflow_utils import start_mlflow_run\n"
+            "from xgboost import XGBClassifier\n"
+            "clf = XGBClassifier(use_label_encoder=False)\n"
+        ),
+    }
+    rt_verdict = judge_generated_project(ir, runtime_bad_files)
+    assert rt_verdict.approved is False
+    assert any("import time" in f for f in rt_verdict.feedback)
+    assert any("@validator" in f for f in rt_verdict.feedback)
+    assert any("use_label_encoder" in f for f in rt_verdict.feedback)
+
+    # Lazy joblib.load() inside a function must NOT trigger the import-time load check
+    lazy_ok_files = {
+        **runtime_bad_files,
+        "src/predict.py": (
+            "import joblib\nfrom pydantic import BaseModel\n"
+            "class Req(BaseModel):\n    x: float\n"
+            "def load_model():\n    return joblib.load('models/model.pkl')\n"
+        ),
+        "src/train.py": VALID_GENERATED_FILES["src/train.py"],
+        "src/mlflow_utils.py": "def helper(): pass\n",
+    }
+    lazy_verdict = judge_generated_project(ir, lazy_ok_files)
+    assert lazy_verdict.approved is True
+    assert lazy_verdict.score == 1.0
+
+    # New checks 12-14: deprecated @app.on_event, fit_transform before split, .str.split("/")
+    modern_bad_files = {
+        **lazy_ok_files,
+        "app/main.py": (
+            "from fastapi import FastAPI\n"
+            "app = FastAPI()\n"
+            "@app.on_event('startup')\n"
+            "def boot(): pass\n"
+            "@app.get('/health')\n"
+            "def h(): return {'status': 'ok'}\n"
+            "@app.post('/predict')\n"
+            "def p(): return {}\n"
+        ),
+        "src/data.py": (
+            "def prep(df):\n"
+            "    s = df['Date'].str.split('/', expand=True)\n"
+            "    return s\n"
+        ),
+        "src/train.py": (
+            "from sklearn.model_selection import train_test_split\n"
+            "from sklearn.preprocessing import StandardScaler\n"
+            "from src.mlflow_utils import start_mlflow_run\n"
+            "def run(X, y):\n"
+            "    Xs = StandardScaler().fit_transform(X)\n"
+            "    return train_test_split(Xs, y)\n"
+        ),
+    }
+    mb_verdict = judge_generated_project(ir, modern_bad_files)
+    assert mb_verdict.approved is False
+    assert any("on_event" in f for f in mb_verdict.feedback)
+    assert any("fit_transform" in f for f in mb_verdict.feedback)
+    assert any("str.split" in f for f in mb_verdict.feedback)
+
+
+def test_upload_validation_and_size_limit(tmp_path: Path) -> None:
+    test_settings = Settings(workspaces_dir=tmp_path / "workspaces", max_upload_bytes=100)
+    app.dependency_overrides[get_settings] = lambda: test_settings
+    app.dependency_overrides[get_llm_dependency] = lambda: MockLLMClient()
+
+    try:
+        client = TestClient(app)
+        assert client.post(
+            "/api/v1/pipeline/upload",
+            files={"file": ("notes.txt", b"hello", "text/plain")},
+        ).status_code == 400
+        assert client.post(
+            "/api/v1/pipeline/upload",
+            files={"file": ("empty.ipynb", b"", "application/x-ipynb+json")},
+        ).status_code == 400
+        assert client.post(
+            "/api/v1/pipeline/upload",
+            files={"file": ("bad.ipynb", b"{invalid", "application/x-ipynb+json")},
+        ).status_code == 400
+        assert client.post(
+            "/api/v1/pipeline/upload",
+            files={"file": ("big.ipynb", b"x" * 200, "application/x-ipynb+json")},
+        ).status_code == 413
+    finally:
+        app.dependency_overrides.clear()
+
+
+def test_github_deploy_guardrails_and_mocked_pr(tmp_path: Path) -> None:
+    test_settings = Settings(
+        workspaces_dir=tmp_path / "workspaces",
+        github_token="ghp_mocktoken1234567890123456",
+        github_repo="acme/mlops-repo",
+    )
+    app.dependency_overrides[get_settings] = lambda: test_settings
+    app.dependency_overrides[get_llm_dependency] = lambda: MockLLMClient()
+
+    try:
+        client = TestClient(app)
+        with SAMPLE_NB_PATH.open("rb") as f:
+            job_id = client.post(
+                "/api/v1/pipeline/upload?sync=true",
+                files={"file": ("sample_notebook.ipynb", f, "application/x-ipynb+json")},
+            ).json()["job_id"]
+
+        assert client.post(
+            f"/api/v1/pipeline/jobs/{job_id}/deploy",
+            json={"confirm": False},
+        ).status_code == 400
+
+        assert client.post(
+            f"/api/v1/pipeline/jobs/{job_id}/deploy",
+            json={"confirm": True, "branch_name": "bad..branch"},
+        ).status_code == 400
+        assert client.post(
+            f"/api/v1/pipeline/jobs/{job_id}/deploy",
+            json={"confirm": True, "branch_name": "bad//branch"},
+        ).status_code == 400
+        assert client.post(
+            f"/api/v1/pipeline/jobs/{job_id}/deploy",
+            json={"confirm": True, "branch_name": "bad/"},
+        ).status_code == 400
+
+        fake_http = MagicMock()
+        fake_http.__enter__.return_value = fake_http
+        fake_http.get.return_value = MagicMock(
+            status_code=200,
+            json=lambda: {"object": {"sha": "abc123"}},
+            raise_for_status=lambda: None,
+        )
+        fake_http.post.side_effect = [
+            MagicMock(status_code=201, raise_for_status=lambda: None),
+            MagicMock(
+                status_code=201,
+                json=lambda: {
+                    "html_url": "https://github.com/acme/mlops-repo/pull/7",
+                    "number": 7,
+                    "head": {"sha": "deadbeef1234"},
+                },
+                raise_for_status=lambda: None,
+            ),
+        ]
+        fake_http.put.return_value = MagicMock(
+            status_code=201,
+            json=lambda: {"commit": {"sha": "deadbeef1234"}},
+            raise_for_status=lambda: None,
+        )
+
+        with patch("src.packaging.git_ops.httpx.Client", return_value=fake_http):
+            resp = client.post(
+                f"/api/v1/pipeline/jobs/{job_id}/deploy",
+                json={"confirm": True, "gate_on_ci": False},
+            )
+        assert resp.status_code == 200
+        assert resp.json()["status"] == "pr_opened"
+        assert resp.json()["pr_url"] == "https://github.com/acme/mlops-repo/pull/7"
+    finally:
+        app.dependency_overrides.clear()
+
+
+def test_refactor_notebook_standalone() -> None:
+    ir = parse_notebook_bytes(SAMPLE_NB_PATH.read_bytes(), "sample_notebook.ipynb")
+    result = refactor_notebook(ir, MockLLMClient(fail_first_with_judge_issue=True))
+    assert result.validation_passed is True
+    assert result.judge_approved is True
+    assert result.judge_score == 1.0
+    assert result.repair_attempts == 1
+
+
+def test_async_upload_sqlite_store_sse_and_ui(tmp_path: Path) -> None:
+    test_settings = Settings(
+        workspaces_dir=tmp_path / "workspaces",
+        jobs_db_path=tmp_path / "workspaces" / "jobs.db",
+        max_repair_retries=3,
+    )
+    app.dependency_overrides[get_settings] = lambda: test_settings
+    app.dependency_overrides[get_llm_dependency] = lambda: MockLLMClient()
+
+    try:
+        with TestClient(app) as client:
+            ui_resp = client.get("/")
+            assert ui_resp.status_code == 200
+            assert "ipynb-to-mlops-agent" in ui_resp.text
+
+            cfg_resp = client.get("/api/v1/pipeline/config")
+            assert cfg_resp.status_code == 200
+            assert "github_configured" in cfg_resp.json()
+            assert "llm_api_key" not in cfg_resp.text
+
+            with SAMPLE_NB_PATH.open("rb") as f:
+                up_resp = client.post(
+                    "/api/v1/pipeline/upload",
+                    files={"file": ("sample_notebook.ipynb", f, "application/x-ipynb+json")},
+                    data={"app_name": "demo-svc", "enable_sandbox": "false"},
+                )
+            assert up_resp.status_code == 202
+            job_id = up_resp.json()["job_id"]
+            assert up_resp.json()["status"] == "queued"
+
+            # Wait for background worker to finish
+            final_data = None
+            for _ in range(40):
+                st = client.get(f"/api/v1/pipeline/jobs/{job_id}")
+                assert st.status_code == 200
+                final_data = st.json()
+                if final_data["status"] in {"completed", "completed_with_warnings", "failed"}:
+                    break
+                time.sleep(0.1)
+            assert final_data is not None
+            assert final_data["status"] == "completed"
+            assert final_data["diff_report"]["judge_approved"] is True
+            assert "dvc.yaml" in final_data["generated_files"]
+
+            jobs_list = client.get("/api/v1/pipeline/jobs")
+            assert jobs_list.status_code == 200
+            assert any(j["job_id"] == job_id for j in jobs_list.json())
+
+            sse_resp = client.get(f"/api/v1/pipeline/jobs/{job_id}/events")
+            assert sse_resp.status_code == 200
+            assert "event: complete" in sse_resp.text
+            assert job_id in sse_resp.text
+    finally:
+        app.dependency_overrides.clear()
+
+
+def test_sandbox_command_isolation_flags(tmp_path: Path) -> None:
+    cmd = build_sandbox_command(tmp_path, image="mlops-sandbox:py311")
+    assert "--network=none" in cmd
+    assert "--read-only" in cmd
+    assert "--cap-drop=ALL" in cmd
+    assert "no-new-privileges" in cmd
+    assert "10001:10001" in cmd
+    assert any(part.endswith(":/workspace:ro") for part in cmd)
+
+    with pytest.raises(ValueError, match="Invalid sandbox image"):
+        build_sandbox_command(tmp_path, image="bad;rm -rf /")
+
+
+def test_missing_api_key_fails_fast_with_503(tmp_path: Path) -> None:
+    test_settings = Settings(
+        workspaces_dir=tmp_path / "workspaces",
+        jobs_db_path=tmp_path / "workspaces" / "jobs.db",
+        llm_api_key="",
+    )
+    app.dependency_overrides[get_settings] = lambda: test_settings
+    app.dependency_overrides[get_llm_dependency] = lambda: OpenAICompatibleLLMClient(api_key="")
+
+    try:
+        client = TestClient(app)
+        cfg = client.get("/api/v1/pipeline/config").json()
+        assert cfg["llm_configured"] is False
+
+        with SAMPLE_NB_PATH.open("rb") as f:
+            resp = client.post(
+                "/api/v1/pipeline/upload",
+                files={"file": ("sample_notebook.ipynb", f, "application/x-ipynb+json")},
+            )
+        assert resp.status_code == 503
+        assert "LLM_API_KEY" in resp.json()["detail"]
+    finally:
+        app.dependency_overrides.clear()
+
+
+def test_full_file_preview_github_connect_and_ci_gate(tmp_path: Path) -> None:
+    test_settings = Settings(
+        workspaces_dir=tmp_path / "workspaces",
+        jobs_db_path=tmp_path / "workspaces" / "jobs.db",
+        max_repair_retries=3,
+    )
+    app.dependency_overrides[get_settings] = lambda: test_settings
+    app.dependency_overrides[get_llm_dependency] = lambda: MockLLMClient()
+
+    try:
+        with TestClient(app) as client:
+            with SAMPLE_NB_PATH.open("rb") as f:
+                job_id = client.post(
+                    "/api/v1/pipeline/upload?sync=true",
+                    files={"file": ("sample_notebook.ipynb", f, "application/x-ipynb+json")},
+                ).json()["job_id"]
+
+            # Full untruncated file read (>1200 chars in .github/workflows/ci-cd.yml)
+            full_resp = client.get(
+                f"/api/v1/pipeline/jobs/{job_id}/files/.github/workflows/ci-cd.yml"
+            )
+            assert full_resp.status_code == 200
+            full_data = full_resp.json()
+            assert len(full_data["content"]) > 1200
+            assert "Deploy to Azure Container Apps" in full_data["content"]
+            assert client.get(
+                f"/api/v1/pipeline/jobs/{job_id}/files/..%2F..%2Fsecret.txt"
+            ).status_code in {400, 404}
+
+            # Connect GitHub (mocked) — token must never be echoed
+            fake_connect = MagicMock()
+            fake_connect.__enter__.return_value = fake_connect
+            fake_connect.get.side_effect = [
+                MagicMock(status_code=200, json=lambda: {"login": "octocat"}, raise_for_status=lambda: None),
+                MagicMock(status_code=200, json=lambda: {"permissions": {"push": True}}, raise_for_status=lambda: None),
+                MagicMock(status_code=200, json=lambda: {"object": {"sha": "aaa111"}}, raise_for_status=lambda: None),
+            ]
+            with patch("src.packaging.git_ops.httpx.Client", return_value=fake_connect):
+                conn_resp = client.post(
+                    "/api/v1/pipeline/github/connect",
+                    json={
+                        "github_token": "github_pat_mocktoken123456789",
+                        "github_repo": "octocat/mlops-target",
+                        "github_base_branch": "main",
+                    },
+                )
+            assert conn_resp.status_code == 200
+            assert "github_pat_" not in conn_resp.text
+            assert conn_resp.json()["login"] == "octocat"
+            cfg = client.get("/api/v1/pipeline/config").json()
+            assert cfg["github_configured"] is True
+            assert cfg["github_source"] == "ui"
+            assert "github_pat_" not in json.dumps(cfg)
+
+            # Deploy with CI/CD gate enabled -> locks download & complete
+            fake_deploy = MagicMock()
+            fake_deploy.__enter__.return_value = fake_deploy
+            fake_deploy.get.return_value = MagicMock(
+                status_code=200, json=lambda: {"object": {"sha": "aaa111"}}, raise_for_status=lambda: None
+            )
+            fake_deploy.put.return_value = MagicMock(
+                status_code=201, json=lambda: {"commit": {"sha": "bbb222"}}, raise_for_status=lambda: None
+            )
+            fake_deploy.post.side_effect = [
+                MagicMock(status_code=201, raise_for_status=lambda: None),
+                MagicMock(
+                    status_code=201,
+                    json=lambda: {
+                        "html_url": "https://github.com/octocat/mlops-target/pull/12",
+                        "number": 12,
+                        "head": {"sha": "bbb222"},
+                    },
+                    raise_for_status=lambda: None,
+                ),
+            ]
+            with patch("src.packaging.git_ops.httpx.Client", return_value=fake_deploy), \
+                 patch("app.main._poll_ci_until_done", return_value=None):
+                dep_resp = client.post(
+                    f"/api/v1/pipeline/jobs/{job_id}/deploy",
+                    json={"confirm": True, "gate_on_ci": True},
+                )
+            assert dep_resp.status_code == 200
+            assert dep_resp.json()["status"] == "awaiting_ci"
+            assert dep_resp.json()["ci_status"] == "pending"
+
+            # Download and complete must be blocked (409) while CI is pending
+            assert client.get(f"/api/v1/pipeline/jobs/{job_id}/download").status_code == 409
+            assert client.post(
+                f"/api/v1/pipeline/jobs/{job_id}/complete",
+                json={"confirm": True, "merge_pr": True},
+            ).status_code == 409
+
+            # CI failure keeps gate closed
+            fake_fail = MagicMock()
+            fake_fail.__enter__.return_value = fake_fail
+            fake_fail.get.return_value = MagicMock(
+                status_code=200,
+                json=lambda: {
+                    "workflow_runs": [
+                        {
+                            "name": "CI/CD to Azure Container Apps",
+                            "status": "completed",
+                            "conclusion": "failure",
+                            "head_sha": "bbb222",
+                            "html_url": "https://github.com/octocat/mlops-target/actions/runs/1",
+                        }
+                    ]
+                },
+                raise_for_status=lambda: None,
+            )
+            with patch("src.packaging.git_ops.httpx.Client", return_value=fake_fail):
+                fail_ci = client.get(f"/api/v1/pipeline/jobs/{job_id}/ci-status")
+            assert fail_ci.status_code == 200
+            assert fail_ci.json()["ci_status"] == "failed"
+            assert client.get(f"/api/v1/pipeline/jobs/{job_id}/download").status_code == 409
+
+            # CI pass unlocks download AND squash-merge completion
+            fake_pass = MagicMock()
+            fake_pass.__enter__.return_value = fake_pass
+            fake_pass.get.return_value = MagicMock(
+                status_code=200,
+                json=lambda: {
+                    "workflow_runs": [
+                        {
+                            "name": "CI/CD to Azure Container Apps",
+                            "status": "completed",
+                            "conclusion": "success",
+                            "head_sha": "bbb222",
+                            "html_url": "https://github.com/octocat/mlops-target/actions/runs/2",
+                        }
+                    ]
+                },
+                raise_for_status=lambda: None,
+            )
+            with patch("src.packaging.git_ops.httpx.Client", return_value=fake_pass):
+                pass_ci = client.get(f"/api/v1/pipeline/jobs/{job_id}/ci-status")
+            assert pass_ci.status_code == 200
+            assert pass_ci.json()["ci_status"] == "passed"
+            assert client.get(f"/api/v1/pipeline/jobs/{job_id}/download").status_code == 200
+
+            fake_merge = MagicMock()
+            fake_merge.__enter__.return_value = fake_merge
+            fake_merge.put.return_value = MagicMock(
+                status_code=200, json=lambda: {"merged": True}, raise_for_status=lambda: None
+            )
+            with patch("src.packaging.git_ops.httpx.Client", return_value=fake_merge), \
+                 patch("app.main._poll_main_deploy_until_done", return_value=None):
+                comp = client.post(
+                    f"/api/v1/pipeline/jobs/{job_id}/complete",
+                    json={"confirm": True, "merge_pr": True},
+                )
+            assert comp.status_code == 200
+            assert comp.json()["status"] == "deploying"
+            assert "Squash-merged PR #12" in comp.json()["message"]
+
+            client.post("/api/v1/pipeline/github/disconnect")
+            assert client.get("/api/v1/pipeline/config").json()["github_configured"] is False
+    finally:
+        client.post("/api/v1/pipeline/github/disconnect")
+        app.dependency_overrides.clear()
+
+
+def test_multi_cloud_cicd_targets_ghcr_azure_aws(tmp_path: Path) -> None:
+    ir = parse_notebook_bytes(SAMPLE_NB_PATH.read_bytes(), "sample_notebook.ipynb")
+    result = refactor_notebook(
+        ir,
+        MockLLMClient(),
+        app_name="multi-cloud-svc",
+        deploy_targets=["ghcr", "azure", "aws"],
+    )
+    assert result.validation_passed is True
+    assert result.judge_approved is True
+    assert result.judge_score == 1.0
+
+    cicd_text = result.files[".github/workflows/ci-cd.yml"]
+    doc = yaml.safe_load(cicd_text)
+    jobs = doc["jobs"]
+    for job_name in (
+        "test",
+        "publish-ghcr",
+        "build-and-push",
+        "deploy",
+        "build-and-push-aws",
+        "deploy-aws",
+    ):
+        assert job_name in jobs
+    assert jobs["publish-ghcr"]["permissions"]["packages"] == "write"
+    assert jobs["build-and-push-aws"]["permissions"]["id-token"] == "write"
+    assert jobs["deploy-aws"]["environment"] == "production"
+    assert "aws-actions/configure-aws-credentials@v4" in cicd_text
+    assert "AWS_SECRET_ACCESS_KEY" not in cicd_text
+    assert "AZURE_CREDENTIALS" not in cicd_text
+
+    # Judge must reject static AWS access keys
+    bad_aws = dict(result.files)
+    bad_aws[".github/workflows/ci-cd.yml"] = (
+        "jobs:\n  deploy:\n    environment: production\n"
+        "    permissions:\n      id-token: write\n"
+        "    steps:\n      - uses: aws-actions/configure-aws-credentials@v4\n"
+        "        with:\n          aws-access-key-id: AKIAEXAMPLE\n"
+    )
+    bad_verdict = judge_generated_project(ir, bad_aws)
+    assert bad_verdict.approved is False
+    assert any("OIDC" in f for f in bad_verdict.feedback)
+
+    # API rejects unknown deploy target with 400
+    test_settings = Settings(
+        workspaces_dir=tmp_path / "workspaces",
+        jobs_db_path=tmp_path / "workspaces" / "jobs.db",
+    )
+    app.dependency_overrides[get_settings] = lambda: test_settings
+    app.dependency_overrides[get_llm_dependency] = lambda: MockLLMClient()
+    try:
+        client = TestClient(app)
+        with SAMPLE_NB_PATH.open("rb") as f:
+            resp = client.post(
+                "/api/v1/pipeline/upload?sync=true",
+                files={"file": ("sample_notebook.ipynb", f, "application/x-ipynb+json")},
+                data={"deploy_targets": "invalid_cloud"},
+            )
+        assert resp.status_code == 400
+        assert "Unsupported deploy target" in resp.json()["detail"]
+    finally:
+        app.dependency_overrides.clear()
+
+
+def test_pickle_static_inspection_and_upload_security(tmp_path: Path) -> None:
+    import os
+    import pickle
+    import zlib
+    import pandas as pd
+    import pickle
+    import zlib
+    from src.ingestion.pickle_inspector import parse_pickle_bytes
+
+    # 1. Malicious pickle payloads must be rejected WITHOUT executing
+    class _Exploit:
+        def __reduce__(self):
+            return (os.system, ("echo SHOULD_NEVER_RUN",))
+
+    class _EvalExploit:
+        def __reduce__(self):
+            return (eval, ("1+1",))
+
+    for proto in (2, 4, 5):
+        evil_bytes = pickle.dumps(_Exploit(), protocol=proto)
+        with pytest.raises(NotebookIngestionError, match="forbidden executable global"):
+            parse_pickle_bytes(evil_bytes, filename="evil.pkl")
+
+    with pytest.raises(NotebookIngestionError, match="forbidden executable global"):
+        parse_pickle_bytes(pickle.dumps(_EvalExploit(), protocol=4), filename="eval.pkl")
+
+    # 2. Corrupt / empty payloads rejected
+    with pytest.raises(NotebookIngestionError):
+        parse_pickle_bytes(b"", filename="empty.pkl")
+    with pytest.raises(NotebookIngestionError):
+        parse_pickle_bytes(b"not a pickle", filename="bad.pkl")
+
+    # 3. Real sklearn Pipeline .pkl (raw + zlib-compressed) inspected safely
+    pd = pytest.importorskip("pandas")
+    sklearn_lr = pytest.importorskip("sklearn.linear_model")
+    sklearn_pipe = pytest.importorskip("sklearn.pipeline")
+    sklearn_prep = pytest.importorskip("sklearn.preprocessing")
+    LogisticRegression = sklearn_lr.LogisticRegression
+    Pipeline = sklearn_pipe.Pipeline
+    StandardScaler = sklearn_prep.StandardScaler
+    X = pd.DataFrame({"open_close": [1.0, -1.0, 2.0, -2.0], "low_high": [-0.5, -1.0, -0.3, -2.0]})
+    y = [1, 0, 1, 0]
+    pipe = Pipeline([("scaler", StandardScaler()), ("clf", LogisticRegression())]).fit(X, y)
+    pkl_bytes = pickle.dumps(pipe, protocol=4)
+
+    ir = parse_pickle_bytes(pkl_bytes, filename="stock_model.pkl")
+    assert ir.input_type == "pickle"
+    assert ir.model_artifact_path == "models/model.pkl"
+    assert "scikit-learn" in ir.detected_frameworks
+    assert "open_close" in ir.feature_names_hint
+    assert "low_high" in ir.feature_names_hint
+
+    z_ir = parse_pickle_bytes(zlib.compress(pkl_bytes), filename="stock_model.pkl")
+    assert "scikit-learn" in z_ir.detected_frameworks
+
+    # 4. End-to-end upload via API (malicious blocked with 400, valid bundled byte-for-byte)
+    test_settings = Settings(
+        workspaces_dir=tmp_path / "workspaces",
+        jobs_db_path=tmp_path / "workspaces" / "jobs.db",
+    )
+    app.dependency_overrides[get_settings] = lambda: test_settings
+    app.dependency_overrides[get_llm_dependency] = lambda: MockLLMClient()
+    try:
+        with TestClient(app) as client:
+            bad_resp = client.post(
+                "/api/v1/pipeline/upload?sync=true",
+                files={"file": ("evil.pkl", pickle.dumps(_Exploit(), protocol=4), "application/octet-stream")},
+            )
+            assert bad_resp.status_code == 400
+            assert "forbidden executable global" in bad_resp.json()["detail"]
+
+            ok_resp = client.post(
+                "/api/v1/pipeline/upload?sync=true",
+                files={"file": ("stock_model.pkl", pkl_bytes, "application/octet-stream")},
+                data={"deploy_targets": "ghcr,azure"},
+            )
+            assert ok_resp.status_code == 200
+            data = ok_resp.json()
+            job_id = data["job_id"]
+            assert data["status"] == "completed"
+            assert "models/model.pkl" in data["generated_files"]
+
+            # Binary file preview returns metadata cleanly without 500
+            meta_prev = client.get(f"/api/v1/pipeline/jobs/{job_id}/files/models/model.pkl")
+            assert meta_prev.status_code == 200
+            assert meta_prev.json()["is_binary"] is True
+            assert meta_prev.json()["bytes"] == len(pkl_bytes)
+
+            # ZIP bundles the exact .pkl bytes untouched
+            zr = client.get(f"/api/v1/pipeline/jobs/{job_id}/download")
+            assert zr.status_code == 200
+            with zipfile.ZipFile(io.BytesIO(zr.content)) as zf:
+                assert zf.read("models/model.pkl") == pkl_bytes
+    finally:
+        app.dependency_overrides.clear()
+
+
+def test_multi_tenant_auth_byok_and_rate_limit(tmp_path: Path) -> None:
+    from app.main import _api_limiter, _upload_limiter, _vault
+
+    _vault.reset()
+    _api_limiter.reset()
+    _upload_limiter.reset()
+
+    test_settings = Settings(
+        workspaces_dir=tmp_path / "workspaces",
+        jobs_db_path=tmp_path / "workspaces" / "jobs.db",
+        auth_mode="required",
+        allow_self_signup=True,
+        admin_api_key="adm_supersecret_key",
+        llm_api_key="",
+        rate_limit_per_min=60,
+        upload_rate_limit_per_min=5,
+    )
+    app.dependency_overrides[get_settings] = lambda: test_settings
+    app.dependency_overrides[get_llm_dependency] = lambda: MockLLMClient()
+    try:
+        with TestClient(app) as client:
+            # Unauthenticated access blocked in required mode
+            assert client.get("/api/v1/pipeline/jobs").status_code == 401
+            with SAMPLE_NB_PATH.open("rb") as f:
+                assert client.post(
+                    "/api/v1/pipeline/upload?sync=true",
+                    files={"file": ("sample_notebook.ipynb", f, "application/x-ipynb+json")},
+                ).status_code == 401
+
+            # Register Tenant A and Tenant B
+            reg_a = client.post("/api/v1/auth/register", json={"display_name": "Alice"})
+            assert reg_a.status_code == 200
+            key_a = reg_a.json()["api_key"]
+            assert key_a.startswith("mlops_")
+
+            reg_b = client.post("/api/v1/auth/register", json={"display_name": "Bob"})
+            assert reg_b.status_code == 200
+            key_b = reg_b.json()["api_key"]
+
+            # Tenant A uploads a job
+            with SAMPLE_NB_PATH.open("rb") as f:
+                job_a = client.post(
+                    "/api/v1/pipeline/upload?sync=true",
+                    headers={"X-API-Key": key_a},
+                    files={"file": ("sample_notebook.ipynb", f, "application/x-ipynb+json")},
+                )
+            assert job_a.status_code == 200
+            job_id_a = job_a.json()["job_id"]
+
+            # Tenant B cannot see, read, preview, or download Tenant A's job
+            list_b = client.get("/api/v1/pipeline/jobs", headers={"X-API-Key": key_b}).json()
+            assert all(j["job_id"] != job_id_a for j in list_b)
+            assert client.get(f"/api/v1/pipeline/jobs/{job_id_a}", headers={"X-API-Key": key_b}).status_code == 403
+            assert client.get(f"/api/v1/pipeline/jobs/{job_id_a}/download", headers={"X-API-Key": key_b}).status_code == 403
+            assert client.get(f"/api/v1/pipeline/jobs/{job_id_a}/files/src/data.py", headers={"X-API-Key": key_b}).status_code == 403
+
+            # Admin can see Tenant A's job
+            assert client.get(f"/api/v1/pipeline/jobs/{job_id_a}", headers={"X-API-Key": "adm_supersecret_key"}).status_code == 200
+
+            # BYOK LLM key is strictly isolated per tenant and never echoed
+            conn = client.post(
+                "/api/v1/auth/llm/connect",
+                headers={"X-API-Key": key_a},
+                json={"api_key": "gsk_tenantAsecret", "base_url": "https://api.groq.com/openai/v1", "model": "openai/gpt-oss-120b"},
+            )
+            assert conn.status_code == 200
+            assert "gsk_tenantAsecret" not in conn.text
+            cfg_a = client.get("/api/v1/pipeline/config", headers={"X-API-Key": key_a}).json()
+            cfg_b = client.get("/api/v1/pipeline/config", headers={"X-API-Key": key_b}).json()
+            assert cfg_a["llm_source"] == "byok"
+            assert cfg_b["llm_source"] is None
+    finally:
+        _vault.reset()
+        _api_limiter.reset()
+        _upload_limiter.reset()
+        app.dependency_overrides.clear()
+
+
+def test_project_zip_ingestion_and_security(tmp_path: Path) -> None:
+    import os
+    import pickle
+    from src.ingestion.project_inspector import parse_project_zip_bytes
+
+    # Valid multi-file zip (.ipynb + .py + requirements.txt)
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w") as zf:
+        zf.writestr("notebooks/exp.ipynb", SAMPLE_NB_PATH.read_bytes())
+        zf.writestr("src/helpers.py", "import lightgbm\ndef clean_rows(df):\n    return df.dropna()\n")
+        zf.writestr("requirements.txt", "scikit-learn==1.5.2\nlightgbm==4.5.0\n")
+    ir, bins = parse_project_zip_bytes(buf.getvalue(), filename="big_project.zip")
+    assert ir.input_type == "project_zip"
+    assert "clean_rows" in ir.functions
+    assert "lightgbm" in ir.detected_frameworks
+    assert "scikit-learn" in ir.detected_frameworks
+    assert bins == {}
+
+    # Zip-slip traversal rejected
+    evil_zip = io.BytesIO()
+    with zipfile.ZipFile(evil_zip, "w") as zf:
+        zf.writestr("../escape.py", "print('pwn')")
+    with pytest.raises(NotebookIngestionError, match="traversal"):
+        parse_project_zip_bytes(evil_zip.getvalue(), filename="evil.zip")
+
+    # Malicious .pkl inside .zip rejected
+    class _Evil:
+        def __reduce__(self):
+            return (os.system, ("echo PWN",))
+
+    pkl_zip = io.BytesIO()
+    with zipfile.ZipFile(pkl_zip, "w") as zf:
+        zf.writestr("models/bad.pkl", pickle.dumps(_Evil(), protocol=4))
+    with pytest.raises(NotebookIngestionError, match="forbidden executable global"):
+        parse_project_zip_bytes(pkl_zip.getvalue(), filename="bad_pkl.zip")
+
+    # Upload via API works end to end
+    test_settings = Settings(
+        workspaces_dir=tmp_path / "workspaces",
+        jobs_db_path=tmp_path / "workspaces" / "jobs.db",
+    )
+    app.dependency_overrides[get_settings] = lambda: test_settings
+    app.dependency_overrides[get_llm_dependency] = lambda: MockLLMClient()
+    try:
+        with TestClient(app) as client:
+            resp = client.post(
+                "/api/v1/pipeline/upload?sync=true",
+                files={"file": ("big_project.zip", buf.getvalue(), "application/zip")},
+            )
+            assert resp.status_code == 200
+            assert resp.json()["status"] == "completed"
+    finally:
+        app.dependency_overrides.clear()
+
+
+def test_observability_ready_metrics_and_request_id(tmp_path: Path) -> None:
+    test_settings = Settings(
+        workspaces_dir=tmp_path / "workspaces",
+        jobs_db_path=tmp_path / "workspaces" / "jobs.db",
+    )
+    app.dependency_overrides[get_settings] = lambda: test_settings
+    try:
+        with TestClient(app) as client:
+            r = client.get("/ready")
+            assert r.status_code == 200
+            assert r.json()["status"] == "ready"
+            assert "X-Request-ID" in r.headers
+
+            m = client.get("/metrics")
+            assert m.status_code == 200
+            assert "mlops_http_requests_total" in m.text
+            assert "mlops_http_request_duration_seconds_count" in m.text
+    finally:
+        app.dependency_overrides.clear()

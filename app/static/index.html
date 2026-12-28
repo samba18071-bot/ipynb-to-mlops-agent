@@ -1,0 +1,1110 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>ipynb-to-mlops-agent · Control Plane</title>
+  <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='8' fill='%235b8cff'/%3E%3Cpath d='M9 21l5-10 4 7 5-6' fill='none' stroke='%23fff' stroke-width='2.6' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E" />
+  <style>
+    :root {
+      --bg: #0b1020;
+      --panel: #121a30;
+      --panel-2: #17223d;
+      --border: #273558;
+      --text: #e6ecff;
+      --muted: #93a4cf;
+      --accent: #5b8cff;
+      --ok: #2dd4a0;
+      --warn: #f5b942;
+      --err: #ff6b7a;
+      --mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+      --sans: Inter, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      font-family: var(--sans);
+      background: radial-gradient(circle at top right, #182752 0%, var(--bg) 52%);
+      color: var(--text);
+      min-height: 100vh;
+    }
+    header {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      gap: 12px;
+      padding: 14px 24px;
+      border-bottom: 1px solid var(--border);
+      background: rgba(11, 16, 32, 0.88);
+      backdrop-filter: blur(8px);
+      position: sticky;
+      top: 0;
+      z-index: 10;
+    }
+    .brand h1 { font-size: 16px; margin: 0; letter-spacing: 0.2px; }
+    .brand span { font-size: 12px; color: var(--muted); }
+    .pills { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; }
+    .pill-link { font-size: 11px; color: var(--muted); text-decoration: none; padding: 5px 8px; border-radius: 999px; border: 1px solid var(--border); }
+    .pill-link:hover { color: var(--text); border-color: var(--accent); }
+    .pill {
+      font-size: 11px;
+      padding: 5px 11px;
+      border-radius: 999px;
+      border: 1px solid var(--border);
+      background: var(--panel);
+      color: var(--muted);
+    }
+    .pill.ok { color: var(--ok); border-color: rgba(45, 212, 160, 0.45); }
+    .pill.warn { color: var(--warn); border-color: rgba(245, 185, 66, 0.45); }
+    .pill-btn {
+      font-size: 11px;
+      padding: 5px 11px;
+      border-radius: 999px;
+      border: 1px solid var(--accent);
+      background: rgba(91, 140, 255, 0.14);
+      color: var(--text);
+      cursor: pointer;
+      font-weight: 600;
+    }
+    .pill-btn.connected { border-color: rgba(45, 212, 160, 0.5); background: rgba(45, 212, 160, 0.12); color: var(--ok); }
+    .layout {
+      display: grid;
+      grid-template-columns: 310px 1fr;
+      gap: 18px;
+      max-width: 1460px;
+      margin: 0 auto;
+      padding: 20px 24px 40px;
+    }
+    @media (max-width: 980px) { .layout { grid-template-columns: 1fr; } }
+    .card {
+      background: var(--panel);
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      padding: 16px;
+      margin-bottom: 16px;
+    }
+    .card h2 {
+      font-size: 12px;
+      text-transform: uppercase;
+      letter-spacing: 0.8px;
+      color: var(--muted);
+      margin: 0 0 12px;
+    }
+    .dropzone {
+      border: 1.5px dashed var(--border);
+      border-radius: 10px;
+      padding: 18px 12px;
+      text-align: center;
+      cursor: pointer;
+      background: var(--panel-2);
+      transition: border-color 0.15s;
+    }
+    .dropzone:hover, .dropzone.drag { border-color: var(--accent); }
+    .dropzone p { margin: 4px 0; font-size: 13px; color: var(--muted); }
+    .dropzone .fname { color: var(--text); font-weight: 600; font-family: var(--mono); font-size: 12px; word-break: break-all; }
+    label.field { display: block; margin-top: 12px; font-size: 12px; color: var(--muted); }
+    input[type="text"], input[type="password"] {
+      width: 100%;
+      margin-top: 4px;
+      padding: 8px 10px;
+      border-radius: 8px;
+      border: 1px solid var(--border);
+      background: var(--bg);
+      color: var(--text);
+      font-family: var(--mono);
+      font-size: 12px;
+    }
+    .check { display: flex; align-items: flex-start; gap: 8px; margin-top: 10px; font-size: 12px; color: var(--muted); line-height: 1.35; }
+    button {
+      border: 1px solid var(--border);
+      background: var(--panel-2);
+      color: var(--text);
+      padding: 8px 14px;
+      border-radius: 8px;
+      font-size: 12px;
+      font-weight: 600;
+      cursor: pointer;
+    }
+    button.primary { background: var(--accent); border-color: var(--accent); color: #fff; }
+    button.full { width: 100%; margin-top: 12px; }
+    button.success { background: rgba(45, 212, 160, 0.18); border-color: rgba(45, 212, 160, 0.55); color: var(--ok); }
+    button.danger { background: rgba(255, 107, 122, 0.12); border-color: rgba(255, 107, 122, 0.5); color: var(--err); }
+    button.ghost { font-size: 12px; padding: 6px 10px; background: var(--panel-2); color: var(--text); border-color: var(--border); }
+    button:disabled { opacity: 0.42; cursor: not-allowed; }
+    a.link-btn {
+      font-size: 12px;
+      padding: 8px 12px;
+      border-radius: 8px;
+      border: 1px solid var(--border);
+      background: var(--panel-2);
+      color: var(--accent);
+      text-decoration: none;
+      font-weight: 600;
+    }
+    .job-item {
+      padding: 10px;
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      margin-bottom: 8px;
+      cursor: pointer;
+      background: var(--panel-2);
+    }
+    .job-item:hover, .job-item.active { border-color: var(--accent); }
+    .job-top { display: flex; justify-content: space-between; align-items: center; gap: 8px; }
+    .job-id { font-family: var(--mono); font-size: 12px; font-weight: 600; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+    .badge {
+      font-size: 10px;
+      padding: 2px 7px;
+      border-radius: 999px;
+      text-transform: uppercase;
+      font-weight: 700;
+      background: #233154;
+      color: var(--muted);
+      white-space: nowrap;
+      flex-shrink: 0;
+    }
+    .badge.completed, .badge.ci_passed, .badge.deployed { background: rgba(45, 212, 160, 0.16); color: var(--ok); }
+    .badge.completed_with_warnings, .badge.awaiting_ci, .badge.deploying { background: rgba(245, 185, 66, 0.16); color: var(--warn); }
+    .badge.failed, .badge.ci_failed, .badge.deploy_failed { background: rgba(255, 107, 122, 0.16); color: var(--err); }
+    .badge.running, .badge.queued { background: rgba(91, 140, 255, 0.18); color: var(--accent); }
+    .job-sub { font-size: 11px; color: var(--muted); margin-top: 4px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+    .flow { display: flex; align-items: center; gap: 7px; flex-wrap: wrap; padding: 6px 0; }
+    .node {
+      padding: 7px 12px;
+      border-radius: 8px;
+      border: 1px solid var(--border);
+      background: var(--panel-2);
+      font-family: var(--mono);
+      font-size: 12px;
+      color: var(--muted);
+    }
+    .node.active { border-color: var(--accent); color: #fff; box-shadow: 0 0 0 2px rgba(91, 140, 255, 0.25); }
+    .node.done { border-color: rgba(45, 212, 160, 0.5); color: var(--ok); }
+    .node.failed { border-color: rgba(255, 107, 122, 0.65); color: var(--err); }
+    .arrow { color: var(--muted); font-size: 13px; }
+    .checklist {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(180px, 1fr));
+      gap: 10px;
+      margin-bottom: 14px;
+    }
+    .chk-card {
+      background: var(--panel-2);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 10px 12px;
+    }
+    .chk-card .k { font-size: 11px; color: var(--muted); }
+    .chk-card .v { font-size: 14px; font-weight: 700; margin-top: 3px; font-family: var(--mono); }
+    .chk-card.pass { border-color: rgba(45, 212, 160, 0.45); }
+    .chk-card.pass .v { color: var(--ok); }
+    .chk-card.warn { border-color: rgba(245, 185, 66, 0.45); }
+    .chk-card.warn .v { color: var(--warn); }
+    .chk-card.fail { border-color: rgba(255, 107, 122, 0.55); }
+    .chk-card.fail .v { color: var(--err); }
+    .ci-box {
+      margin: 0 0 12px;
+      padding: 10px 12px;
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      background: var(--bg);
+      font-size: 12px;
+    }
+    .ci-row { display: flex; justify-content: space-between; align-items: center; gap: 10px; padding: 4px 0; border-bottom: 1px solid #18223d; }
+    .ci-row:last-child { border-bottom: 0; }
+    .logs {
+      background: var(--bg);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 10px 12px;
+      font-family: var(--mono);
+      font-size: 12px;
+      max-height: 170px;
+      overflow-y: auto;
+      white-space: pre-wrap;
+      color: #c8d6ff;
+    }
+    .actions { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; margin-bottom: 12px; }
+    .file-layout { display: grid; grid-template-columns: 230px 1fr; gap: 12px; }
+    @media (max-width: 760px) { .file-layout { grid-template-columns: 1fr; } }
+    .file-list { max-height: 440px; overflow-y: auto; border: 1px solid var(--border); border-radius: 8px; background: var(--bg); }
+    .file-btn {
+      display: block;
+      width: 100%;
+      text-align: left;
+      border: 0;
+      border-bottom: 1px solid #1b2644;
+      border-radius: 0;
+      background: transparent;
+      color: var(--muted);
+      font-family: var(--mono);
+      font-size: 11px;
+      padding: 8px 10px;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+      cursor: pointer;
+    }
+    .file-btn.active { background: var(--panel-2); color: #fff; }
+    .code-wrap { border: 1px solid var(--border); border-radius: 8px; background: var(--bg); overflow: hidden; }
+    .code-head {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      gap: 8px;
+      padding: 7px 12px;
+      background: var(--panel-2);
+      border-bottom: 1px solid var(--border);
+      font-family: var(--mono);
+      font-size: 11px;
+      color: var(--muted);
+    }
+    .code-scroll { max-height: 405px; overflow: auto; display: flex; font-family: var(--mono); font-size: 12px; line-height: 1.5; }
+    .line-nums {
+      margin: 0;
+      padding: 10px 8px 10px 10px;
+      text-align: right;
+      color: #54658f;
+      user-select: none;
+      border-right: 1px solid #1b2644;
+      white-space: pre;
+    }
+    pre.code {
+      margin: 0;
+      padding: 10px 12px;
+      white-space: pre;
+      color: #dce6ff;
+      flex: 1;
+      overflow: visible;
+    }
+    pre.mermaid-code {
+      margin: 10px 0 0;
+      padding: 10px 12px;
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      background: var(--bg);
+      font-family: var(--mono);
+      font-size: 12px;
+      max-height: 200px;
+      overflow: auto;
+      white-space: pre;
+      color: #dce6ff;
+    }
+    .warn-list { margin: 8px 0 0; padding-left: 18px; font-size: 12px; color: var(--warn); }
+    .muted { font-size: 12px; color: var(--muted); }
+    .err-box { color: var(--err); font-size: 12px; margin-top: 8px; }
+    .ok-text { color: var(--ok); font-size: 12px; }
+    .modal-backdrop {
+      position: fixed;
+      inset: 0;
+      background: rgba(5, 8, 18, 0.74);
+      display: none;
+      align-items: center;
+      justify-content: center;
+      z-index: 30;
+    }
+    .modal-backdrop.open { display: flex; }
+    .modal { width: 92%; max-width: 470px; }
+  </style>
+</head>
+<body>
+  <header>
+    <div class="brand">
+      <h1>ipynb-to-mlops-agent</h1>
+      <span>Safe nbformat · LangGraph · 14-Check Judge · CI/CD-Gated Completion</span>
+    </div>
+    <div class="pills" id="statusPills"></div>
+  </header>
+
+  <main class="layout">
+    <aside>
+      <section class="card">
+        <h2>Refactor Project or Model</h2>
+        <div class="dropzone" id="dropzone">
+          <p>Drop a <code>.ipynb</code>, <code>.pkl</code>, or <code>.zip</code> repo here or click to browse</p>
+          <p class="fname" id="selectedFile">No file selected</p>
+          <input type="file" id="fileInput" accept=".ipynb,.pkl,.zip" hidden />
+        </div>
+        <label class="field">
+          Service Name
+          <input type="text" id="appName" value="mlops-service" maxlength="49" />
+        </label>
+        <div class="field" style="margin-top:12px;font-size:12px;color:var(--muted);">Deploy Targets After Tests Pass (on <code>main</code>)</div>
+        <label class="check"><input type="checkbox" id="tgtGhcr" checked /> GitHub Container Registry (GHCR)</label>
+        <label class="check"><input type="checkbox" id="tgtAzure" checked /> Azure Container Apps (OIDC)</label>
+        <label class="check"><input type="checkbox" id="tgtAws" /> AWS App Runner / ECR (OIDC)</label>
+        <label class="check" style="margin-top:12px;">
+          <input type="checkbox" id="sandboxToggle" />
+          Run isolated Docker sandbox smoke tests
+        </label>
+        <button class="primary full" id="uploadBtn" disabled>Start Async Pipeline</button>
+        <div class="err-box" id="uploadError"></div>
+      </section>
+
+      <section class="card">
+        <h2>Recent Jobs</h2>
+        <div id="jobsList" class="muted">Loading jobs…</div>
+      </section>
+    </aside>
+
+    <section>
+      <section class="card">
+        <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:8px;">
+          <h2 style="margin:0;">Pipeline & CI/CD Flow</h2>
+          <button class="ghost" id="toggleMermaidBtn">Show Mermaid</button>
+        </div>
+        <div class="flow" id="flowGraph"></div>
+        <pre class="mermaid-code" id="mermaidBox" style="display:none;"></pre>
+      </section>
+
+      <section class="card" id="jobDetailCard">
+        <h2 id="detailTitle">Select or Upload a Job</h2>
+        <div class="checklist" id="checklistGrid"></div>
+        <div class="actions" id="jobActions" style="display:none;">
+          <button id="downloadBtn">Download .zip</button>
+          <button class="primary" id="openPrBtn">Run GitHub CI/CD Gate</button>
+          <button class="ghost" id="refreshCiBtn" style="display:none;">Refresh CI Status</button>
+          <button class="success" id="completeBtn" style="display:none;">Merge PR & Complete</button>
+          <a class="link-btn" id="prLink" target="_blank" rel="noopener noreferrer" style="display:none;">Open PR</a>
+          <a class="link-btn" id="runLink" target="_blank" rel="noopener noreferrer" style="display:none;">Actions Run</a>
+          <span class="muted" id="actionHint"></span>
+        </div>
+        <div class="ci-box" id="ciBox" style="display:none;"></div>
+        <div class="logs" id="stageLogs">Waiting for job selection…</div>
+        <ul class="warn-list" id="warningsList"></ul>
+      </section>
+
+      <section class="card" id="filesCard" style="display:none;">
+        <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:10px;">
+          <h2 style="margin:0;">Full Output Code Preview (Check Before Download)</h2>
+          <span class="muted" id="fileCountLabel"></span>
+        </div>
+        <div class="file-layout">
+          <div class="file-list" id="fileList"></div>
+          <div class="code-wrap">
+            <div class="code-head">
+              <span id="codeMeta">Select a file…</span>
+              <div style="display:flex;gap:6px;">
+                <button class="ghost" id="copyCodeBtn">Copy</button>
+                <button class="ghost" id="downloadFileBtn">Download File</button>
+              </div>
+            </div>
+            <div class="code-scroll">
+              <pre class="line-nums" id="lineNums"></pre>
+              <pre class="code" id="codePreview"></pre>
+            </div>
+          </div>
+        </div>
+      </section>
+    </section>
+  </main>
+
+  <div class="modal-backdrop" id="authModal">
+    <div class="card modal">
+      <h2>Workspace Sign In / Register</h2>
+      <p class="muted" style="margin-top:0;">
+        Each workspace gets isolated jobs, rate limits, and in-memory BYOK LLM/GitHub credentials.
+      </p>
+      <label class="field">New Workspace Name <input type="text" id="regName" placeholder="alice-mlops" maxlength="60" /></label>
+      <button class="primary full" id="regBtn">Create Isolated Workspace</button>
+      <div id="newKeyBox" style="display:none;margin-top:10px;padding:10px;border:1px solid rgba(45,212,160,0.5);border-radius:8px;background:var(--bg);">
+        <div class="ok-text">Save your API key (shown once):</div>
+        <div id="newKeyVal" style="font-family:var(--mono);font-size:11px;word-break:break-all;margin:6px 0;"></div>
+        <button class="ghost" id="copyNewKeyBtn">Copy Key & Continue</button>
+      </div>
+      <hr style="border:0;border-top:1px solid var(--border);margin:14px 0;" />
+      <label class="field">Or Sign In with Existing API Key <input type="password" id="loginKey" placeholder="mlops_..." autocomplete="off" /></label>
+      <div class="err-box" id="authError"></div>
+      <div style="display:flex;gap:8px;margin-top:12px;justify-content:flex-end;">
+        <button id="authCancelBtn">Close</button>
+        <button class="primary" id="loginBtn">Sign In</button>
+      </div>
+    </div>
+  </div>
+
+  <div class="modal-backdrop" id="llmModal">
+    <div class="card modal">
+      <h2>Configure LLM (BYOK · In-Memory)</h2>
+      <p class="muted" style="margin-top:0;">
+        Bring your own OpenAI-compatible key (Groq, OpenAI, Azure OpenAI, Ollama). Kept strictly in memory for your workspace only.
+      </p>
+      <label class="field">Base URL <input type="text" id="llmBaseUrl" value="https://api.groq.com/openai/v1" /></label>
+      <label class="field">Model <input type="text" id="llmModel" value="openai/gpt-oss-120b" /></label>
+      <label class="field">API Key <input type="password" id="llmKey" placeholder="gsk_... or sk-..." autocomplete="off" /></label>
+      <div class="err-box" id="llmError"></div>
+      <div style="display:flex;gap:8px;margin-top:14px;justify-content:flex-end;">
+        <button class="danger" id="llmDisconnectBtn" style="margin-right:auto;display:none;">Disconnect</button>
+        <button id="llmCancelBtn">Cancel</button>
+        <button class="primary" id="llmSubmitBtn">Save LLM Key</button>
+      </div>
+    </div>
+  </div>
+
+  <div class="modal-backdrop" id="ghModal">
+    <div class="card modal">
+      <h2>Connect GitHub for CI/CD</h2>
+      <p class="muted" style="margin-top:0;">
+        Token is verified live and kept strictly in memory (never written to SQLite, logs, or generated code).
+        Fine-grained PAT needs <strong>Contents</strong>, <strong>Pull requests</strong>, and <strong>Workflows</strong> (Read & write).
+      </p>
+      <label class="field">Repository (owner/repo) <input type="text" id="ghRepo" placeholder="samba18071-bot/mlops-generated-service" /></label>
+      <label class="field">Base Branch <input type="text" id="ghBranch" value="main" /></label>
+      <label class="field">GitHub Fine-Grained PAT <input type="password" id="ghToken" placeholder="github_pat_..." autocomplete="off" /></label>
+      <div class="err-box" id="ghError"></div>
+      <div style="display:flex;gap:8px;margin-top:14px;justify-content:flex-end;">
+        <button class="danger" id="ghDisconnectBtn" style="margin-right:auto;display:none;">Disconnect</button>
+        <button id="ghCancelBtn">Cancel</button>
+        <button class="primary" id="ghSubmitBtn">Test & Connect</button>
+      </div>
+    </div>
+  </div>
+
+  <div class="modal-backdrop" id="prModal">
+    <div class="card modal">
+      <h2>Push & Run GitHub CI/CD Gate</h2>
+      <p class="muted" style="margin-top:0;">
+        Opens a PR on your connected GitHub repository so GitHub Actions runs <code>test</code> automatically.
+      </p>
+      <label class="field">Branch Name <input type="text" id="prBranch" /></label>
+      <label class="field">PR Title <input type="text" id="prTitle" /></label>
+      <label class="check">
+        <input type="checkbox" id="gateOnCi" checked />
+        Lock download & completion until GitHub Actions CI/CD passes
+      </label>
+      <label class="check">
+        <input type="checkbox" id="prConfirm" />
+        I confirm pushing this reviewed repository to GitHub.
+      </label>
+      <div class="err-box" id="prError"></div>
+      <div style="display:flex;gap:10px;margin-top:14px;justify-content:flex-end;">
+        <button id="prCancelBtn">Cancel</button>
+        <button class="primary" id="prSubmitBtn">Push & Start CI/CD</button>
+      </div>
+    </div>
+  </div>
+
+  <script>
+    const STAGES = ["ingest", "refactor", "validate", "repair", "judge", "sandbox", "package", "ci_cd", "done"];
+    let selectedFile = null;
+    let activeJobId = null;
+    let activeJobData = null;
+    let activeSource = null;
+    let ciPollTimer = null;
+    let activeFilePath = null;
+    let activeFileContent = "";
+    let appConfig = { github_configured: false };
+
+    function el(tag, className, text) {
+      const node = document.createElement(tag);
+      if (className) node.className = className;
+      if (text !== undefined && text !== null) node.textContent = String(text);
+      return node;
+    }
+
+    function stopCiPolling() {
+      if (ciPollTimer) { clearInterval(ciPollTimer); ciPollTimer = null; }
+    }
+
+    function renderFlow(currentStage, stageLogs, ciStatus) {
+      const flow = document.getElementById("flowGraph");
+      flow.textContent = "";
+      const seen = new Set();
+      (stageLogs || []).forEach((line) => {
+        const prefix = String(line).split(":")[0].trim();
+        if (STAGES.includes(prefix)) seen.add(prefix);
+      });
+      STAGES.forEach((stage, i) => {
+        const node = el("div", "node", stage);
+        if (stage === "ci_cd") {
+          if (ciStatus === "failed") node.classList.add("failed");
+          else if (ciStatus === "passed") node.classList.add("done");
+          else if (ciStatus === "pending" || currentStage === "ci_cd") node.classList.add("active");
+        } else if (stage === "done") {
+          if (currentStage === "done" && ciStatus !== "pending" && ciStatus !== "failed") node.classList.add("done");
+        } else if (currentStage === "failed" && stage === "refactor" && !seen.has("refactor")) {
+          node.classList.add("failed");
+        } else if (stage === currentStage) {
+          node.classList.add("active");
+        } else if (seen.has(stage) || currentStage === "done" || currentStage === "ci_passed") {
+          node.classList.add("done");
+        }
+        flow.appendChild(node);
+        if (i < STAGES.length - 1) flow.appendChild(el("span", "arrow", "→"));
+      });
+    }
+
+    function renderPills() {
+      const pills = document.getElementById("statusPills");
+      pills.textContent = "";
+
+      const llmBtn = el(
+        "button",
+        "pill-btn" + (appConfig.llm_configured ? " connected" : ""),
+        appConfig.llm_configured ? "LLM: " + appConfig.llm_model : "Configure LLM"
+      );
+      llmBtn.addEventListener("click", openLlmModal);
+      pills.appendChild(llmBtn);
+
+      const ghBtn = el(
+        "button",
+        "pill-btn" + (appConfig.github_configured ? " connected" : ""),
+        appConfig.github_configured
+          ? "GitHub: " + appConfig.github_repo + (appConfig.github_login ? " (@" + appConfig.github_login + ")" : "")
+          : "Connect GitHub"
+      );
+      ghBtn.addEventListener("click", openGithubModal);
+      pills.appendChild(ghBtn);
+
+      if (appConfig.auth_mode === "required" || appConfig.tenant_id) {
+        const userBtn = el(
+          "button",
+          "pill-btn" + (appConfig.authenticated ? " connected" : ""),
+          appConfig.authenticated ? "@" + (appConfig.display_name || appConfig.tenant_id) : "Sign In"
+        );
+        userBtn.addEventListener("click", () => {
+          if (appConfig.authenticated) {
+            openAuthModal();
+          } else {
+            openAuthModal();
+          }
+        });
+        pills.appendChild(userBtn);
+      }
+
+      const docsLink = el("a", "pill-link", "API");
+      docsLink.href = "/docs";
+      docsLink.target = "_blank";
+      docsLink.rel = "noopener noreferrer";
+      pills.appendChild(docsLink);
+
+      const metricsLink = el("a", "pill-link", "Metrics");
+      metricsLink.href = "/metrics";
+      metricsLink.target = "_blank";
+      metricsLink.rel = "noopener noreferrer";
+      pills.appendChild(metricsLink);
+    }
+
+    async function loadConfigAndGraph() {
+      const [cfgRes, graphRes] = await Promise.all([
+        fetch("/api/v1/pipeline/config"),
+        fetch("/api/v1/pipeline/graph"),
+      ]);
+      appConfig = await cfgRes.json();
+      const graphData = await graphRes.json();
+      document.getElementById("mermaidBox").textContent = graphData.mermaid || "";
+      document.getElementById("sandboxToggle").checked = Boolean(appConfig.sandbox_default);
+      renderPills();
+
+      if (appConfig.auth_mode === "required" && !appConfig.authenticated) {
+        document.getElementById("uploadError").textContent = "Sign in or create a workspace to start.";
+        document.getElementById("uploadBtn").disabled = true;
+        openAuthModal();
+      } else if (!appConfig.llm_configured) {
+        document.getElementById("uploadError").textContent =
+          "Click 'Configure LLM' in the top bar to add your API key (BYOK).";
+        document.getElementById("uploadBtn").disabled = true;
+      } else {
+        document.getElementById("uploadError").textContent = "";
+      }
+    }
+
+    async function refreshJobs(autoSelect = false) {
+      const list = document.getElementById("jobsList");
+      if (appConfig.auth_mode === "required" && !appConfig.authenticated) {
+        list.textContent = "Sign in to view your workspace jobs.";
+        return;
+      }
+      const res = await fetch("/api/v1/pipeline/jobs");
+      if (res.status === 401) {
+        list.textContent = "Sign in to view your workspace jobs.";
+        return;
+      }
+      const jobs = await res.json();
+      list.textContent = "";
+      if (!jobs.length) {
+        list.appendChild(el("div", "muted", "No jobs yet."));
+        return;
+      }
+      const badgeMap = {
+        completed_with_warnings: "warnings",
+        awaiting_ci: "awaiting ci",
+        ci_passed: "ci passed",
+        ci_failed: "ci failed",
+        deploying: "deploying",
+        deployed: "deployed",
+        deploy_failed: "deploy failed",
+      };
+      jobs.forEach((job) => {
+        const card = el("div", "job-item" + (job.job_id === activeJobId ? " active" : ""));
+        const top = el("div", "job-top");
+        top.appendChild(el("span", "job-id", job.job_id));
+        const badge = el("span", "badge " + job.status, badgeMap[job.status] || job.status);
+        badge.title = job.status;
+        top.appendChild(badge);
+        card.appendChild(top);
+        const sub = job.notebook_name + (job.judge_score !== null ? " · judge " + job.judge_score : "");
+        card.appendChild(el("div", "job-sub", sub));
+        card.addEventListener("click", () => selectJob(job.job_id));
+        list.appendChild(card);
+      });
+      if (autoSelect && !activeJobId && jobs.length) {
+        selectJob(jobs[0].job_id);
+      }
+    }
+
+    async function loadFullFile(jobId, path) {
+      activeFilePath = path;
+      document.querySelectorAll(".file-btn").forEach((x) => {
+        x.classList.toggle("active", x.dataset.path === path);
+      });
+      document.getElementById("codeMeta").textContent = path + " · loading…";
+      const res = await fetch(
+        "/api/v1/pipeline/jobs/" + encodeURIComponent(jobId) + "/files/" + path.split("/").map(encodeURIComponent).join("/")
+      );
+      if (!res.ok) {
+        document.getElementById("codeMeta").textContent = path + " · error";
+        document.getElementById("lineNums").textContent = "";
+        document.getElementById("codePreview").textContent = "Failed to load file (HTTP " + res.status + ").";
+        activeFileContent = "";
+        return;
+      }
+      const data = await res.json();
+      activeFileContent = data.content;
+      const lines = data.content.split("\n");
+      const label = data.is_binary ? " (binary artifact)" : " (full file)";
+      document.getElementById("codeMeta").textContent =
+        path + " · " + lines.length + " line(s) · " + data.bytes + " bytes" + label;
+      document.getElementById("copyCodeBtn").disabled = Boolean(data.is_binary);
+      document.getElementById("downloadFileBtn").disabled = Boolean(data.is_binary);
+      document.getElementById("lineNums").textContent =
+        lines.map((_, idx) => String(idx + 1)).join("\n");
+      document.getElementById("codePreview").textContent = data.content;
+    }
+
+    function renderChecklist(data) {
+      const grid = document.getElementById("checklistGrid");
+      grid.textContent = "";
+      const dr = data.diff_report;
+      if (!dr) return;
+
+      const cards = [
+        [
+          "AST & Security Lint",
+          dr.validation_passed ? "PASS" : "FAIL",
+          dr.validation_passed ? "pass" : "fail",
+        ],
+        [
+          "14-Check Judge Gate",
+          String(dr.judge_score) + (dr.judge_approved ? " APPROVED" : " REVIEW"),
+          dr.judge_approved ? "pass" : "warn",
+        ],
+        [
+          "Docker Sandbox",
+          dr.sandbox_executed ? (dr.sandbox_passed ? "PASS" : "FAIL") : "SKIPPED",
+          dr.sandbox_executed ? (dr.sandbox_passed ? "pass" : "fail") : "",
+        ],
+        [
+          "GitHub CI/CD Gate",
+          data.ci_status ? data.ci_status.toUpperCase() : "NOT STARTED",
+          data.ci_status === "passed" ? "pass" : data.ci_status === "failed" ? "fail" : data.ci_status === "pending" ? "warn" : "",
+        ],
+      ];
+      cards.forEach(([k, v, cls]) => {
+        const c = el("div", "chk-card" + (cls ? " " + cls : ""));
+        c.appendChild(el("div", "k", k));
+        c.appendChild(el("div", "v", v));
+        grid.appendChild(c);
+      });
+    }
+
+    function renderJobDetail(data) {
+      activeJobData = data;
+      document.getElementById("detailTitle").textContent = "Job " + data.job_id + " · " + data.status;
+      renderFlow(data.current_stage, data.stage_logs, data.ci_status);
+      renderChecklist(data);
+      document.getElementById("stageLogs").textContent = (data.stage_logs || []).join("\n") || "Queued…";
+
+      const warningsList = document.getElementById("warningsList");
+      warningsList.textContent = "";
+      (data.warnings || []).forEach((w) => warningsList.appendChild(el("li", "", w)));
+      if (data.error) warningsList.appendChild(el("li", "err-box", data.error));
+
+      const ciBox = document.getElementById("ciBox");
+      ciBox.textContent = "";
+      if (data.pr_url || (data.ci_summary && data.ci_summary.length)) {
+        ciBox.style.display = "block";
+        if (data.ci_summary && data.ci_summary.length) {
+          data.ci_summary.forEach((chk) => {
+            const row = el("div", "ci-row");
+            row.appendChild(el("span", "", chk.name + " · " + chk.status));
+            row.appendChild(el("span", chk.conclusion === "success" ? "ok-text" : chk.conclusion ? "err-box" : "muted", chk.conclusion || "running…"));
+            ciBox.appendChild(row);
+          });
+        } else {
+          ciBox.appendChild(el("div", "muted", "Waiting for GitHub Actions workflow run to register on branch " + (data.branch_name || "") + "…"));
+        }
+      } else {
+        ciBox.style.display = "none";
+      }
+
+      const actions = document.getElementById("jobActions");
+      const showActions = ["completed", "completed_with_warnings", "awaiting_ci", "ci_passed", "ci_failed", "deploying", "deployed", "deploy_failed"].includes(data.status);
+      actions.style.display = showActions ? "flex" : "none";
+
+      const gated = Boolean(data.ci_gate_active && data.ci_status !== "passed");
+      const dlBtn = document.getElementById("downloadBtn");
+      dlBtn.disabled = gated;
+      dlBtn.textContent = gated ? "Download Locked (Awaiting CI)" : "Download .zip";
+
+      const prBtn = document.getElementById("openPrBtn");
+      prBtn.disabled = !appConfig.github_configured || data.status === "awaiting_ci";
+      prBtn.style.display = data.ci_status === "passed" ? "none" : "inline-block";
+
+      const refreshCiBtn = document.getElementById("refreshCiBtn");
+      refreshCiBtn.style.display = data.branch_name && data.ci_status !== "passed" ? "inline-block" : "none";
+
+      const completeBtn = document.getElementById("completeBtn");
+      completeBtn.style.display = data.status === "ci_passed" && data.pr_number ? "inline-block" : "none";
+
+      const prLink = document.getElementById("prLink");
+      if (data.pr_url) { prLink.href = data.pr_url; prLink.style.display = "inline-block"; }
+      else { prLink.style.display = "none"; }
+
+      const runLink = document.getElementById("runLink");
+      if (data.ci_run_url) { runLink.href = data.ci_run_url; runLink.style.display = "inline-block"; }
+      else { runLink.style.display = "none"; }
+
+      const hint = document.getElementById("actionHint");
+      if (!appConfig.github_configured && !data.pr_url) {
+        hint.textContent = "Click 'Connect GitHub' in the top bar to enable CI/CD gating.";
+      } else if (data.status === "awaiting_ci") {
+        hint.textContent = "Polling GitHub Actions every 5s…";
+      } else if (data.status === "ci_failed") {
+        hint.textContent = "CI/CD failed — fix on GitHub or re-run before completing.";
+      } else if (data.status === "ci_passed") {
+        hint.textContent = "CI/CD passed! Ready to download or merge PR.";
+      } else {
+        hint.textContent = "Review full code below before downloading or running CI/CD.";
+      }
+
+      const filesCard = document.getElementById("filesCard");
+      const fileList = document.getElementById("fileList");
+      fileList.textContent = "";
+      const names = (data.generated_files && data.generated_files.length)
+        ? [...data.generated_files].sort()
+        : Object.keys(data.file_previews || {}).sort();
+      if (names.length && showActions) {
+        filesCard.style.display = "block";
+        document.getElementById("fileCountLabel").textContent = names.length + " file(s)";
+        names.forEach((name) => {
+          const b = el("button", "file-btn", name);
+          b.dataset.path = name;
+          b.addEventListener("click", () => loadFullFile(data.job_id, name));
+          fileList.appendChild(b);
+        });
+        const initial = activeFilePath && names.includes(activeFilePath)
+          ? activeFilePath
+          : (names.includes("src/train.py") ? "src/train.py" : names[0]);
+        loadFullFile(data.job_id, initial);
+      } else {
+        filesCard.style.display = "none";
+      }
+
+      stopCiPolling();
+      if (data.status === "awaiting_ci" || data.status === "deploying") {
+        ciPollTimer = setInterval(() => pollCiStatus(data.job_id), 5000);
+      }
+    }
+
+    async function pollCiStatus(jobId) {
+      const res = await fetch("/api/v1/pipeline/jobs/" + encodeURIComponent(jobId) + "/ci-status");
+      if (!res.ok) return;
+      const ci = await res.json();
+      if (ci.status !== "awaiting_ci") {
+        stopCiPolling();
+        selectJob(jobId);
+      } else if (activeJobData && activeJobId === jobId) {
+        activeJobData.ci_status = ci.ci_status;
+        activeJobData.ci_summary = ci.summary;
+        activeJobData.ci_run_url = ci.ci_run_url;
+        renderJobDetail(activeJobData);
+      }
+    }
+
+    async function selectJob(jobId) {
+      if (activeSource) { activeSource.close(); activeSource = null; }
+      stopCiPolling();
+      if (activeJobId !== jobId) activeFilePath = null;
+      activeJobId = jobId;
+      refreshJobs();
+      const res = await fetch("/api/v1/pipeline/jobs/" + encodeURIComponent(jobId));
+      const data = await res.json();
+      if (!res.ok) {
+        document.getElementById("detailTitle").textContent = "Error loading job " + jobId;
+        document.getElementById("stageLogs").textContent = data.detail || ("HTTP " + res.status);
+        document.getElementById("filesCard").style.display = "none";
+        document.getElementById("jobActions").style.display = "none";
+        return;
+      }
+      renderJobDetail(data);
+
+      if (data.status === "queued" || data.status === "running") {
+        const es = new EventSource("/api/v1/pipeline/jobs/" + encodeURIComponent(jobId) + "/events");
+        activeSource = es;
+        es.addEventListener("update", (ev) => {
+          const d = JSON.parse(ev.data);
+          renderFlow(d.current_stage, d.stage_logs, null);
+          document.getElementById("stageLogs").textContent = (d.stage_logs || []).join("\n");
+          document.getElementById("detailTitle").textContent = "Job " + jobId + " · " + d.status;
+        });
+        es.addEventListener("complete", async () => {
+          es.close();
+          activeSource = null;
+          const finalRes = await fetch("/api/v1/pipeline/jobs/" + encodeURIComponent(jobId));
+          renderJobDetail(await finalRes.json());
+          refreshJobs();
+        });
+        es.onerror = () => { es.close(); activeSource = null; };
+      }
+    }
+
+    function openAuthModal() {
+      document.getElementById("authError").textContent = "";
+      document.getElementById("newKeyBox").style.display = "none";
+      document.getElementById("authModal").classList.add("open");
+    }
+    function openLlmModal() {
+      document.getElementById("llmError").textContent = "";
+      document.getElementById("llmKey").value = "";
+      document.getElementById("llmDisconnectBtn").style.display =
+        appConfig.llm_source === "byok" ? "inline-block" : "none";
+      document.getElementById("llmModal").classList.add("open");
+    }
+    document.getElementById("authCancelBtn").addEventListener("click", () => {
+      document.getElementById("authModal").classList.remove("open");
+    });
+    document.getElementById("regBtn").addEventListener("click", async () => {
+      const err = document.getElementById("authError");
+      err.textContent = "";
+      const res = await fetch("/api/v1/auth/register", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ display_name: document.getElementById("regName").value.trim() || "workspace" }),
+      });
+      const body = await res.json();
+      if (!res.ok) { err.textContent = body.detail || "Registration failed."; return; }
+      document.getElementById("newKeyVal").textContent = body.api_key || "";
+      document.getElementById("newKeyBox").style.display = "block";
+      await loadConfigAndGraph();
+      await refreshJobs(true);
+    });
+    document.getElementById("copyNewKeyBtn").addEventListener("click", async () => {
+      const k = document.getElementById("newKeyVal").textContent;
+      if (k) await navigator.clipboard.writeText(k);
+      document.getElementById("authModal").classList.remove("open");
+      if (!appConfig.llm_configured) openLlmModal();
+    });
+    document.getElementById("loginBtn").addEventListener("click", async () => {
+      const err = document.getElementById("authError");
+      err.textContent = "";
+      const res = await fetch("/api/v1/auth/login", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ api_key: document.getElementById("loginKey").value.trim() }),
+      });
+      const body = await res.json();
+      if (!res.ok) { err.textContent = body.detail || "Sign in failed."; return; }
+      document.getElementById("loginKey").value = "";
+      document.getElementById("authModal").classList.remove("open");
+      await loadConfigAndGraph();
+      await refreshJobs(true);
+    });
+    document.getElementById("llmCancelBtn").addEventListener("click", () => {
+      document.getElementById("llmModal").classList.remove("open");
+    });
+    document.getElementById("llmDisconnectBtn").addEventListener("click", async () => {
+      await fetch("/api/v1/auth/llm/disconnect", { method: "POST" });
+      document.getElementById("llmModal").classList.remove("open");
+      await loadConfigAndGraph();
+    });
+    document.getElementById("llmSubmitBtn").addEventListener("click", async () => {
+      const err = document.getElementById("llmError");
+      err.textContent = "";
+      const res = await fetch("/api/v1/auth/llm/connect", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          base_url: document.getElementById("llmBaseUrl").value.trim(),
+          model: document.getElementById("llmModel").value.trim(),
+          api_key: document.getElementById("llmKey").value.trim(),
+        }),
+      });
+      const body = await res.json();
+      if (!res.ok) { err.textContent = body.detail || "Failed to save LLM key."; return; }
+      document.getElementById("llmKey").value = "";
+      document.getElementById("llmModal").classList.remove("open");
+      await loadConfigAndGraph();
+    });
+
+    function openGithubModal() {
+      document.getElementById("ghRepo").value = appConfig.github_repo || "";
+      document.getElementById("ghBranch").value = appConfig.github_base_branch || "main";
+      document.getElementById("ghToken").value = "";
+      document.getElementById("ghError").textContent = "";
+      document.getElementById("ghDisconnectBtn").style.display =
+        appConfig.github_source === "ui" ? "inline-block" : "none";
+      document.getElementById("ghModal").classList.add("open");
+    }
+
+    document.getElementById("ghCancelBtn").addEventListener("click", () => {
+      document.getElementById("ghModal").classList.remove("open");
+    });
+    document.getElementById("ghDisconnectBtn").addEventListener("click", async () => {
+      await fetch("/api/v1/pipeline/github/disconnect", { method: "POST" });
+      document.getElementById("ghModal").classList.remove("open");
+      await loadConfigAndGraph();
+      if (activeJobData) renderJobDetail(activeJobData);
+    });
+    document.getElementById("ghSubmitBtn").addEventListener("click", async () => {
+      const errBox = document.getElementById("ghError");
+      errBox.textContent = "";
+      const res = await fetch("/api/v1/pipeline/github/connect", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          github_repo: document.getElementById("ghRepo").value.trim(),
+          github_base_branch: document.getElementById("ghBranch").value.trim() || "main",
+          github_token: document.getElementById("ghToken").value.trim(),
+        }),
+      });
+      const body = await res.json();
+      if (!res.ok) {
+        errBox.textContent = body.detail || "GitHub connection failed.";
+        return;
+      }
+      document.getElementById("ghToken").value = "";
+      document.getElementById("ghModal").classList.remove("open");
+      await loadConfigAndGraph();
+      if (activeJobData) renderJobDetail(activeJobData);
+    });
+
+    const dropzone = document.getElementById("dropzone");
+    const fileInput = document.getElementById("fileInput");
+    function setFile(f) {
+      selectedFile = f;
+      document.getElementById("selectedFile").textContent = f ? f.name : "No file selected";
+      document.getElementById("uploadBtn").disabled = !f || appConfig.llm_configured === false;
+      document.getElementById("uploadError").textContent =
+        appConfig.llm_configured === false
+          ? "LLM_API_KEY is not configured. Set it in .env and restart the server."
+          : "";
+    }
+    dropzone.addEventListener("click", () => fileInput.click());
+    fileInput.addEventListener("change", (e) => setFile(e.target.files[0] || null));
+    dropzone.addEventListener("dragover", (e) => { e.preventDefault(); dropzone.classList.add("drag"); });
+    dropzone.addEventListener("dragleave", () => dropzone.classList.remove("drag"));
+    dropzone.addEventListener("drop", (e) => {
+      e.preventDefault();
+      dropzone.classList.remove("drag");
+      setFile(e.dataTransfer.files[0] || null);
+    });
+
+    document.getElementById("uploadBtn").addEventListener("click", async () => {
+      if (!selectedFile) return;
+      const errBox = document.getElementById("uploadError");
+      errBox.textContent = "";
+      const form = new FormData();
+      form.append("file", selectedFile);
+      form.append("app_name", document.getElementById("appName").value.trim() || "mlops-service");
+      const targets = [];
+      if (document.getElementById("tgtGhcr").checked) targets.push("ghcr");
+      if (document.getElementById("tgtAzure").checked) targets.push("azure");
+      if (document.getElementById("tgtAws").checked) targets.push("aws");
+      if (!targets.length) {
+        errBox.textContent = "Select at least one deploy target (GitHub GHCR, Azure, or AWS).";
+        return;
+      }
+      form.append("deploy_targets", targets.join(","));
+      form.append("enable_sandbox", String(document.getElementById("sandboxToggle").checked));
+      const res = await fetch("/api/v1/pipeline/upload", { method: "POST", body: form });
+      const body = await res.json();
+      if (!res.ok) { errBox.textContent = body.detail || "Upload failed."; return; }
+      selectJob(body.job_id);
+    });
+
+    document.getElementById("toggleMermaidBtn").addEventListener("click", (e) => {
+      const box = document.getElementById("mermaidBox");
+      const open = box.style.display === "block";
+      box.style.display = open ? "none" : "block";
+      e.target.textContent = open ? "Show Mermaid" : "Hide Mermaid";
+    });
+    document.getElementById("downloadBtn").addEventListener("click", () => {
+      if (activeJobId) window.location.href = "/api/v1/pipeline/jobs/" + encodeURIComponent(activeJobId) + "/download";
+    });
+    document.getElementById("refreshCiBtn").addEventListener("click", () => {
+      if (activeJobId) pollCiStatus(activeJobId);
+    });
+    document.getElementById("copyCodeBtn").addEventListener("click", async () => {
+      if (activeFileContent) await navigator.clipboard.writeText(activeFileContent);
+    });
+    document.getElementById("downloadFileBtn").addEventListener("click", () => {
+      if (!activeFilePath) return;
+      const blob = new Blob([activeFileContent], { type: "text/plain;charset=utf-8" });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement("a");
+      a.href = url;
+      a.download = activeFilePath.split("/").pop();
+      a.click();
+      URL.revokeObjectURL(url);
+    });
+
+    document.getElementById("completeBtn").addEventListener("click", async () => {
+      const res = await fetch("/api/v1/pipeline/jobs/" + encodeURIComponent(activeJobId) + "/complete", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ confirm: true, merge_pr: true }),
+      });
+      const body = await res.json();
+      if (!res.ok) {
+        document.getElementById("actionHint").textContent = body.detail || "Merge failed.";
+        return;
+      }
+      selectJob(activeJobId);
+    });
+
+    const prModal = document.getElementById("prModal");
+    document.getElementById("openPrBtn").addEventListener("click", () => {
+      document.getElementById("prBranch").value = "mlops/job-" + activeJobId;
+      document.getElementById("prTitle").value = "chore(mlops): scaffold service for job " + activeJobId;
+      document.getElementById("gateOnCi").checked = true;
+      document.getElementById("prConfirm").checked = false;
+      document.getElementById("prError").textContent = "";
+      prModal.classList.add("open");
+    });
+    document.getElementById("prCancelBtn").addEventListener("click", () => prModal.classList.remove("open"));
+    document.getElementById("prSubmitBtn").addEventListener("click", async () => {
+      const res = await fetch("/api/v1/pipeline/jobs/" + encodeURIComponent(activeJobId) + "/deploy", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          confirm: document.getElementById("prConfirm").checked,
+          branch_name: document.getElementById("prBranch").value.trim(),
+          pr_title: document.getElementById("prTitle").value.trim(),
+          gate_on_ci: document.getElementById("gateOnCi").checked,
+        }),
+      });
+      const body = await res.json();
+      if (!res.ok) {
+        document.getElementById("prError").textContent = body.detail || "PR creation failed.";
+        return;
+      }
+      prModal.classList.remove("open");
+      selectJob(activeJobId);
+    });
+
+    renderFlow("", [], null);
+    loadConfigAndGraph();
+    refreshJobs(true);
+  </script>
+</body>
+</html>

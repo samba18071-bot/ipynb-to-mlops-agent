@@ -1,0 +1,263 @@
+import base64
+import re
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any
+from urllib.parse import quote
+
+import httpx
+from pydantic import SecretStr
+
+REPO_RE = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
+BRANCH_RE = re.compile(r"^[A-Za-z0-9._/-]{1,100}$")
+
+
+@dataclass
+class GitHubPublishResult:
+    branch_name: str
+    pr_url: str
+    pr_number: int = 0
+    head_sha: str = ""
+
+
+@dataclass
+class GitHubConnectionInfo:
+    repo: str
+    base_branch: str
+    login: str
+    can_push: bool
+
+
+@dataclass
+class CIStatusResult:
+    ci_status: str  # "pending" | "passed" | "failed"
+    summary: list[dict[str, str]] = field(default_factory=list)
+    run_url: str | None = None
+
+
+def _is_valid_branch(branch: str) -> bool:
+    return (
+        bool(BRANCH_RE.match(branch))
+        and ".." not in branch
+        and "//" not in branch
+        and not branch.startswith("/")
+        and not branch.endswith("/")
+    )
+
+
+def validate_repo_and_branch(github_repo: str, branch: str) -> None:
+    owner_repo = github_repo.split("/")
+    if not REPO_RE.match(github_repo) or any(part in {".", ".."} for part in owner_repo):
+        raise ValueError(f"Invalid GITHUB_REPO format (expected owner/repo): {github_repo!r}")
+    if not _is_valid_branch(branch):
+        raise ValueError(f"Invalid branch name: {branch!r}")
+
+
+def _headers(github_token: SecretStr | str) -> dict[str, str]:
+    token_value = (
+        github_token.get_secret_value()
+        if isinstance(github_token, SecretStr)
+        else github_token
+    )
+    return {
+        "Authorization": f"Bearer {token_value.strip()}",
+        "Accept": "application/vnd.github+json",
+        "X-GitHub-Api-Version": "2022-11-28",
+    }
+
+
+def verify_github_connection(
+    github_token: SecretStr | str,
+    github_repo: str,
+    base_branch: str = "main",
+) -> GitHubConnectionInfo:
+    """Verify token validity, target repository access, and base branch existence."""
+    validate_repo_and_branch(github_repo, base_branch)
+    api_base = f"https://api.github.com/repos/{github_repo}"
+
+    with httpx.Client(timeout=20.0, headers=_headers(github_token)) as client:
+        user_resp = client.get("https://api.github.com/user")
+        user_resp.raise_for_status()
+        login = str(user_resp.json().get("login", "unknown"))
+
+        repo_resp = client.get(api_base)
+        repo_resp.raise_for_status()
+        repo_data = repo_resp.json()
+        perms = repo_data.get("permissions") or {}
+        can_push = bool(perms.get("push", False))
+
+        ref_resp = client.get(f"{api_base}/git/ref/heads/{quote(base_branch, safe='/')}")
+        ref_resp.raise_for_status()
+
+    return GitHubConnectionInfo(
+        repo=github_repo,
+        base_branch=base_branch,
+        login=login,
+        can_push=can_push,
+    )
+
+
+def publish_workspace_to_github(
+    project_dir: Path,
+    github_token: SecretStr | str,
+    github_repo: str,
+    base_branch: str,
+    branch_name: str,
+    pr_title: str,
+) -> GitHubPublishResult:
+    """Push generated files to a new GitHub branch and open a pull request."""
+    validate_repo_and_branch(github_repo, branch_name)
+    validate_repo_and_branch(github_repo, base_branch)
+
+    api_base = f"https://api.github.com/repos/{github_repo}"
+    head_sha = ""
+
+    with httpx.Client(timeout=30.0, headers=_headers(github_token)) as client:
+        ref_resp = client.get(f"{api_base}/git/ref/heads/{quote(base_branch, safe='/')}")
+        ref_resp.raise_for_status()
+        base_sha = ref_resp.json()["object"]["sha"]
+        head_sha = base_sha
+
+        create_ref_resp = client.post(
+            f"{api_base}/git/refs",
+            json={"ref": f"refs/heads/{branch_name}", "sha": base_sha},
+        )
+        if create_ref_resp.status_code == 422:
+            raise ValueError(f"Branch '{branch_name}' already exists or ref is invalid.")
+        create_ref_resp.raise_for_status()
+
+        skip_parts = {"__pycache__", ".pytest_cache", "mlruns"}
+        for file_path in sorted(project_dir.rglob("*")):
+            if not file_path.is_file():
+                continue
+            rel = file_path.relative_to(project_dir)
+            if any(part in skip_parts for part in rel.parts) or file_path.suffix == ".pyc":
+                continue
+            rel_path = rel.as_posix()
+            encoded = base64.b64encode(file_path.read_bytes()).decode("ascii")
+            put_resp = client.put(
+                f"{api_base}/contents/{quote(rel_path, safe='/')}",
+                json={
+                    "message": f"chore(mlops): add {rel_path}",
+                    "content": encoded,
+                    "branch": branch_name,
+                },
+            )
+            put_resp.raise_for_status()
+            commit_info = put_resp.json().get("commit") or {}
+            if commit_info.get("sha"):
+                head_sha = str(commit_info["sha"])
+
+        pr_resp = client.post(
+            f"{api_base}/pulls",
+            json={
+                "title": pr_title,
+                "head": branch_name,
+                "base": base_branch,
+                "body": "Automated MLOps refactoring generated by ipynb-to-mlops-agent.",
+            },
+        )
+        pr_resp.raise_for_status()
+        pr_data = pr_resp.json()
+        pr_url = pr_data["html_url"]
+        pr_number = int(pr_data.get("number", 0))
+        pr_head = pr_data.get("head") or {}
+        if pr_head.get("sha"):
+            head_sha = str(pr_head["sha"])
+
+    return GitHubPublishResult(
+        branch_name=branch_name,
+        pr_url=pr_url,
+        pr_number=pr_number,
+        head_sha=head_sha,
+    )
+
+
+def get_branch_ci_status(
+    github_token: SecretStr | str,
+    github_repo: str,
+    branch_name: str,
+    head_sha: str | None = None,
+    event: str | None = None,
+) -> CIStatusResult:
+    """Fetch GitHub Actions workflow runs and check runs for a PR branch/commit."""
+    validate_repo_and_branch(github_repo, branch_name)
+    api_base = f"https://api.github.com/repos/{github_repo}"
+    summary: list[dict[str, str]] = []
+    run_url: str | None = None
+
+    params: dict[str, Any] = {"branch": branch_name, "per_page": 10}
+    if event:
+        params["event"] = event
+
+    with httpx.Client(timeout=20.0, headers=_headers(github_token)) as client:
+        runs_resp = client.get(
+            f"{api_base}/actions/runs",
+            params=params,
+        )
+        runs_resp.raise_for_status()
+        runs = runs_resp.json().get("workflow_runs") or []
+        if head_sha:
+            sha_runs = [r for r in runs if r.get("head_sha") == head_sha]
+            if sha_runs:
+                runs = sha_runs
+
+        for run in runs:
+            status = str(run.get("status") or "queued")
+            conclusion = str(run.get("conclusion") or "")
+            summary.append(
+                {
+                    "name": str(run.get("name") or "workflow"),
+                    "status": status,
+                    "conclusion": conclusion,
+                    "url": str(run.get("html_url") or ""),
+                }
+            )
+            if run_url is None and run.get("html_url"):
+                run_url = str(run["html_url"])
+
+        if not summary and head_sha:
+            checks_resp = client.get(f"{api_base}/commits/{quote(head_sha, safe='')}/check-runs")
+            if checks_resp.status_code == 200:
+                for chk in checks_resp.json().get("check_runs") or []:
+                    summary.append(
+                        {
+                            "name": str(chk.get("name") or "check"),
+                            "status": str(chk.get("status") or "queued"),
+                            "conclusion": str(chk.get("conclusion") or ""),
+                            "url": str(chk.get("html_url") or ""),
+                        }
+                    )
+                    if run_url is None and chk.get("html_url"):
+                        run_url = str(chk["html_url"])
+
+    if not summary:
+        return CIStatusResult(ci_status="pending", summary=[], run_url=run_url)
+
+    fail_conclusions = {"failure", "cancelled", "timed_out", "action_required", "startup_failure"}
+    if any(item["status"] != "completed" for item in summary):
+        return CIStatusResult(ci_status="pending", summary=summary, run_url=run_url)
+    if any(item["conclusion"] in fail_conclusions for item in summary):
+        return CIStatusResult(ci_status="failed", summary=summary, run_url=run_url)
+    if all(item["conclusion"] in {"success", "neutral", "skipped"} for item in summary):
+        return CIStatusResult(ci_status="passed", summary=summary, run_url=run_url)
+    return CIStatusResult(ci_status="pending", summary=summary, run_url=run_url)
+
+
+def merge_pull_request(
+    github_token: SecretStr | str,
+    github_repo: str,
+    pr_number: int,
+    commit_title: str | None = None,
+) -> dict[str, Any]:
+    """Squash-merge a passing pull request on GitHub."""
+    if pr_number <= 0:
+        raise ValueError("Invalid pull request number.")
+    api_base = f"https://api.github.com/repos/{github_repo}"
+    payload: dict[str, Any] = {"merge_method": "squash"}
+    if commit_title:
+        payload["commit_title"] = commit_title
+    with httpx.Client(timeout=20.0, headers=_headers(github_token)) as client:
+        resp = client.put(f"{api_base}/pulls/{pr_number}/merge", json=payload)
+        resp.raise_for_status()
+        return resp.json()

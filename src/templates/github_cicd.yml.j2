@@ -1,0 +1,211 @@
+{%- set targets = deploy_targets | default(["azure"]) -%}
+name: CI/CD Multi-Cloud Deployment
+
+on:
+  push:
+    branches: ["main"]
+  pull_request:
+    branches: ["main"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  IMAGE_NAME: {{ app_name | default("mlops-service") }}
+{%- if "azure" in targets %}
+{% raw %}
+  AZURE_CONTAINER_APP: ${{ vars.AZURE_CONTAINER_APP || 'mlops-service-app' }}
+  AZURE_RESOURCE_GROUP: ${{ vars.AZURE_RESOURCE_GROUP || 'mlops-rg' }}
+  AZURE_ACR_NAME: ${{ vars.AZURE_ACR_NAME }}
+{% endraw %}
+{%- endif %}
+{%- if "aws" in targets %}
+{% raw %}
+  AWS_REGION: ${{ vars.AWS_REGION || 'us-east-1' }}
+  AWS_ECR_REPOSITORY: ${{ vars.AWS_ECR_REPOSITORY || 'mlops-service' }}
+  AWS_APPRUNNER_SERVICE_ARN: ${{ vars.AWS_APPRUNNER_SERVICE_ARN }}
+{% endraw %}
+{%- endif %}
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: "pip"
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt
+
+      - name: Run pytest
+        run: pytest -v
+{% if "ghcr" in targets %}
+{% raw %}
+  publish-ghcr:
+    needs: test
+    if: github.ref == 'refs/heads/main' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Log in to GitHub Container Registry
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Build and push GHCR image
+        run: |
+          IMAGE_URI="ghcr.io/${{ github.repository }}:${GITHUB_SHA::12}"
+          LATEST_URI="ghcr.io/${{ github.repository }}:latest"
+          IMAGE_URI_LOWER=$(echo "$IMAGE_URI" | tr '[:upper:]' '[:lower:]')
+          LATEST_URI_LOWER=$(echo "$LATEST_URI" | tr '[:upper:]' '[:lower:]')
+          docker build -t "$IMAGE_URI_LOWER" -t "$LATEST_URI_LOWER" .
+          docker push "$IMAGE_URI_LOWER"
+          docker push "$LATEST_URI_LOWER"
+{% endraw %}
+{% endif -%}
+{% if "azure" in targets %}
+{% raw %}
+  build-and-push:
+    needs: test
+    if: github.ref == 'refs/heads/main' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch')
+    runs-on: ubuntu-latest
+    permissions:
+      id-token: write
+      contents: read
+    outputs:
+      image_tag: ${{ steps.meta.outputs.tag }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Verify required ACR variable
+        run: |
+          if [ -z "${{ env.AZURE_ACR_NAME }}" ]; then
+            echo "AZURE_ACR_NAME repository variable is required." >&2
+            exit 1
+          fi
+
+      - name: Azure Login (OIDC)
+        uses: azure/login@v2
+        with:
+          client-id: ${{ secrets.AZURE_CLIENT_ID }}
+          tenant-id: ${{ secrets.AZURE_TENANT_ID }}
+          subscription-id: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
+
+      - name: Set image tag
+        id: meta
+        run: echo "tag=${GITHUB_SHA::12}" >> "$GITHUB_OUTPUT"
+
+      - name: Log in to Azure Container Registry
+        run: az acr login --name "${{ env.AZURE_ACR_NAME }}"
+
+      - name: Build and push Docker image
+        run: |
+          IMAGE_URI="${{ env.AZURE_ACR_NAME }}.azurecr.io/${{ env.IMAGE_NAME }}:${{ steps.meta.outputs.tag }}"
+          docker build -t "$IMAGE_URI" .
+          docker push "$IMAGE_URI"
+
+  deploy:
+    needs: build-and-push
+    runs-on: ubuntu-latest
+    environment: production
+    concurrency:
+      group: production-deploy-azure
+      cancel-in-progress: false
+    permissions:
+      id-token: write
+      contents: read
+    steps:
+      - name: Azure Login (OIDC)
+        uses: azure/login@v2
+        with:
+          client-id: ${{ secrets.AZURE_CLIENT_ID }}
+          tenant-id: ${{ secrets.AZURE_TENANT_ID }}
+          subscription-id: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
+
+      - name: Deploy to Azure Container Apps
+        run: |
+          IMAGE_URI="${{ env.AZURE_ACR_NAME }}.azurecr.io/${{ env.IMAGE_NAME }}:${{ needs.build-and-push.outputs.image_tag }}"
+          az containerapp update \
+            --name "${{ env.AZURE_CONTAINER_APP }}" \
+            --resource-group "${{ env.AZURE_RESOURCE_GROUP }}" \
+            --image "$IMAGE_URI"
+{% endraw %}
+{% endif -%}
+{% if "aws" in targets %}
+{% raw %}
+  build-and-push-aws:
+    needs: test
+    if: github.ref == 'refs/heads/main' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch')
+    runs-on: ubuntu-latest
+    permissions:
+      id-token: write
+      contents: read
+    outputs:
+      image_uri: ${{ steps.push-aws.outputs.image_uri }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Configure AWS Credentials (OIDC)
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ secrets.AWS_ROLE_ARN }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      - name: Log in to Amazon ECR
+        id: login-ecr
+        uses: aws-actions/amazon-ecr-login@v2
+
+      - name: Build and push Docker image to ECR
+        id: push-aws
+        run: |
+          IMAGE_URI="${{ steps.login-ecr.outputs.registry }}/${{ env.AWS_ECR_REPOSITORY }}:${GITHUB_SHA::12}"
+          docker build -t "$IMAGE_URI" .
+          docker push "$IMAGE_URI"
+          echo "image_uri=$IMAGE_URI" >> "$GITHUB_OUTPUT"
+
+  deploy-aws:
+    needs: build-and-push-aws
+    runs-on: ubuntu-latest
+    environment: production
+    concurrency:
+      group: production-deploy-aws
+      cancel-in-progress: false
+    permissions:
+      id-token: write
+      contents: read
+    steps:
+      - name: Configure AWS Credentials (OIDC)
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ secrets.AWS_ROLE_ARN }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      - name: Deploy to AWS App Runner
+        run: |
+          if [ -z "${{ env.AWS_APPRUNNER_SERVICE_ARN }}" ]; then
+            echo "AWS_APPRUNNER_SERVICE_ARN repository variable is required." >&2
+            exit 1
+          fi
+          aws apprunner update-service \
+            --service-arn "${{ env.AWS_APPRUNNER_SERVICE_ARN }}" \
+            --source-configuration "{\"ImageRepository\":{\"ImageIdentifier\":\"${{ needs.build-and-push-aws.outputs.image_uri }}\",\"ImageRepositoryType\":\"ECR\",\"ImageConfiguration\":{\"Port\":\"8000\"}}}"
+{% endraw %}
+{% endif -%}

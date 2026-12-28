@@ -1,0 +1,22 @@
+services:
+  mlops-agent:
+    build: .
+    image: ipynb-to-mlops-agent:latest
+    container_name: ipynb-to-mlops-agent
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:8000:8000"
+    env_file:
+      - .env
+    environment:
+      AUTH_MODE: optional
+      WORKSPACES_DIR: /app/workspaces
+      JOBS_DB_PATH: /app/workspaces/jobs.db
+    volumes:
+      - ./workspaces:/app/workspaces
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health', timeout=3)"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 10s

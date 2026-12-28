@@ -1,0 +1,1390 @@
+import asyncio
+import json
+import re
+import threading
+import uuid
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import asynccontextmanager
+from pathlib import Path
+from typing import Any, AsyncIterator
+
+import httpx
+from fastapi import (
+    Depends,
+    FastAPI,
+    File,
+    Form,
+    HTTPException,
+    Query,
+    Request,
+    Response,
+    UploadFile,
+)
+from fastapi.responses import FileResponse, HTMLResponse, PlainTextResponse, StreamingResponse
+from pydantic import SecretStr
+
+from app.schemas import (
+    AuthLoginRequest,
+    AuthRegisterRequest,
+    AuthSessionResponse,
+    CIStatusResponse,
+    CompleteJobRequest,
+    DeployRequest,
+    DeployResponse,
+    DiffReport,
+    GitHubConnectRequest,
+    GitHubConnectResponse,
+    HealthResponse,
+    JobStatusResponse,
+    JobSummary,
+    LLMConnectRequest,
+    LLMConnectResponse,
+    UploadResponse,
+)
+from src.agent.graph import build_pipeline_graph, get_pipeline_mermaid
+from src.agent.llm_client import LLMClient, OpenAICompatibleLLMClient, get_llm_client
+from src.auth import (
+    SESSION_COOKIE_NAME,
+    SlidingWindowRateLimiter,
+    TenantPrincipal,
+    TenantSecretsVault,
+    authenticate_api_key,
+    generate_api_key,
+    hash_api_key,
+)
+from src.config import Settings, get_settings
+from src.ingestion.parser import NotebookIngestionError, parse_notebook_bytes
+from src.ingestion.pickle_inspector import parse_pickle_bytes
+from src.ingestion.project_inspector import parse_project_zip_bytes
+from src.observability import MetricsRegistry, log_json_event, request_observability_middleware
+from src.packaging.git_ops import (
+    get_branch_ci_status,
+    merge_pull_request,
+    publish_workspace_to_github,
+    verify_github_connection,
+)
+from src.packaging.job_store import JobStore
+from src.packaging.workspace import (
+    create_workspace_zip,
+    load_job_state,
+    read_workspace_file,
+    validate_job_id,
+)
+
+STATIC_DIR = Path(__file__).resolve().parent / "static"
+APP_NAME_RE = re.compile(r"^[a-zA-Z0-9][a-zA-Z0-9_-]{0,48}$")
+ALLOWED_DEPLOY_TARGETS = {"azure", "aws", "ghcr"}
+ALLOWED_EXTENSIONS = (".ipynb", ".pkl", ".zip")
+TERMINAL_STATUSES = {
+    "completed",
+    "completed_with_warnings",
+    "failed",
+    "ci_passed",
+    "ci_failed",
+    "deployed",
+    "deploy_failed",
+}
+PREVIEWABLE_STATUSES = {
+    "completed",
+    "completed_with_warnings",
+    "awaiting_ci",
+    "ci_passed",
+    "ci_failed",
+    "deploying",
+    "deployed",
+    "deploy_failed",
+}
+
+_base_settings = get_settings()
+_executor_lock = threading.Lock()
+_executor: ThreadPoolExecutor | None = None
+_stores_lock = threading.Lock()
+_stores: dict[str, JobStore] = {}
+_vault = TenantSecretsVault()
+_api_limiter = SlidingWindowRateLimiter(window_seconds=60.0)
+_upload_limiter = SlidingWindowRateLimiter(window_seconds=60.0)
+_metrics = MetricsRegistry()
+
+
+def _get_executor(max_workers: int = 2) -> ThreadPoolExecutor:
+    global _executor
+    with _executor_lock:
+        if _executor is None:
+            _executor = ThreadPoolExecutor(
+                max_workers=max(1, max_workers),
+                thread_name_prefix="mlops-worker",
+            )
+        return _executor
+
+
+def get_job_store(settings: Settings = Depends(get_settings)) -> JobStore:
+    target_db = (
+        settings.jobs_db_path
+        if settings.jobs_db_path != Path("workspaces/jobs.db")
+        else settings.workspaces_dir / "jobs.db"
+    )
+    db_key = str(target_db.resolve())
+    with _stores_lock:
+        store = _stores.get(db_key)
+        if store is None:
+            store = JobStore(target_db)
+            _stores[db_key] = store
+        return store
+
+
+@asynccontextmanager
+async def lifespan(app: FastAPI) -> AsyncIterator[None]:
+    _get_executor(_base_settings.max_worker_threads)
+    yield
+    global _executor
+    with _executor_lock:
+        if _executor is not None:
+            _executor.shutdown(wait=True)
+            _executor = None
+
+
+app = FastAPI(
+    title=_base_settings.app_name,
+    version=_base_settings.app_version,
+    description="Multi-tenant MLOps control plane for refactoring notebooks, .pkl models, and .zip repos into verified cloud deployments.",
+    lifespan=lifespan,
+)
+
+
+@app.middleware("http")
+async def observability_mw(request: Request, call_next):
+    return await request_observability_middleware(request, call_next, _metrics)
+
+
+def _has_secret(value: Any) -> bool:
+    if value is None:
+        return False
+    raw = value.get_secret_value() if hasattr(value, "get_secret_value") else str(value)
+    return bool(raw and raw.strip())
+
+
+def _extract_raw_api_key(request: Request) -> str | None:
+    header_key = request.headers.get("X-API-Key")
+    if header_key:
+        return header_key
+    auth_header = request.headers.get("Authorization", "")
+    if auth_header.lower().startswith("bearer "):
+        return auth_header[7:].strip()
+    cookie_key = request.cookies.get(SESSION_COOKIE_NAME)
+    if cookie_key:
+        return cookie_key
+    return None
+
+
+def _set_session_cookie(response: Response, request: Request, raw_key: str) -> None:
+    is_https = (
+        request.url.scheme == "https"
+        or request.headers.get("x-forwarded-proto", "").lower() == "https"
+    )
+    response.set_cookie(
+        key=SESSION_COOKIE_NAME,
+        value=raw_key,
+        httponly=True,
+        samesite="lax",
+        secure=is_https,
+        max_age=7 * 24 * 3600,
+    )
+
+
+def get_current_principal(
+    request: Request,
+    settings: Settings = Depends(get_settings),
+    store: JobStore = Depends(get_job_store),
+) -> TenantPrincipal:
+    raw_key = _extract_raw_api_key(request)
+    if raw_key:
+        principal = authenticate_api_key(raw_key, store, settings.admin_api_key)
+        if principal is not None:
+            return principal
+        if settings.auth_mode.lower() == "required":
+            raise HTTPException(status_code=401, detail="Invalid API key or session.")
+
+    if settings.auth_mode.lower() == "required":
+        raise HTTPException(
+            status_code=401,
+            detail="Authentication required. Sign in or provide X-API-Key.",
+        )
+    return TenantPrincipal(tenant_id="local", display_name="Local", is_admin=True)
+
+
+def get_optional_principal(
+    request: Request,
+    settings: Settings = Depends(get_settings),
+    store: JobStore = Depends(get_job_store),
+) -> TenantPrincipal | None:
+    raw_key = _extract_raw_api_key(request)
+    if raw_key:
+        principal = authenticate_api_key(raw_key, store, settings.admin_api_key)
+        if principal is not None:
+            return principal
+    if settings.auth_mode.lower() != "required":
+        return TenantPrincipal(tenant_id="local", display_name="Local", is_admin=True)
+    return None
+
+
+def _enforce_rate_limit(limiter: SlidingWindowRateLimiter, key: str, limit: int) -> None:
+    allowed, retry_after = limiter.check(key, limit)
+    if not allowed:
+        raise HTTPException(
+            status_code=429,
+            detail="Rate limit exceeded. Please retry shortly.",
+            headers={"Retry-After": str(retry_after)},
+        )
+
+
+def _assert_job_access(record: dict[str, Any], principal: TenantPrincipal) -> None:
+    owner_id = record.get("owner_id", "local")
+    if principal.is_admin or owner_id == principal.tenant_id:
+        return
+    raise HTTPException(status_code=403, detail="Access denied for this job.")
+
+
+def get_llm_dependency(settings: Settings = Depends(get_settings)) -> LLMClient:
+    return get_llm_client(settings)
+
+
+def _resolve_llm_client(
+    principal: TenantPrincipal,
+    settings: Settings,
+    fallback_client: LLMClient,
+) -> LLMClient:
+    # Preserve test dependency overrides (e.g. MockLLMClient)
+    if not isinstance(fallback_client, OpenAICompatibleLLMClient):
+        return fallback_client
+    byok = _vault.get_llm(principal.tenant_id)
+    if byok is not None:
+        return OpenAICompatibleLLMClient(
+            api_key=byok["api_key"],
+            model=byok["model"],
+            base_url=byok["base_url"],
+            max_tokens=settings.llm_max_tokens,
+        )
+    return fallback_client
+
+
+def _resolve_github_config(
+    principal: TenantPrincipal,
+    settings: Settings,
+) -> tuple[SecretStr | None, str | None, str, str | None, str | None]:
+    """Return (token, repo, base_branch, login, source) preferring per-tenant BYOK over .env."""
+    gh = _vault.get_github(principal.tenant_id)
+    if gh is not None:
+        return gh["token"], gh["repo"], gh["base_branch"], gh.get("login"), "ui"
+    if principal.is_admin and _has_secret(settings.github_token) and settings.github_repo:
+        return settings.github_token, settings.github_repo, settings.github_base_branch, None, "env"
+    return None, (settings.github_repo if principal.is_admin else None), settings.github_base_branch, None, None
+
+
+def _parse_deploy_targets(raw: str) -> list[str]:
+    items = [t.strip().lower() for t in raw.split(",") if t.strip()]
+    if not items:
+        return ["azure"]
+    invalid = [t for t in items if t not in ALLOWED_DEPLOY_TARGETS]
+    if invalid:
+        raise ValueError(
+            f"Unsupported deploy target(s): {', '.join(invalid)}. Allowed: azure, aws, ghcr."
+        )
+    return list(dict.fromkeys(items))
+
+
+def _run_pipeline_job(
+    job_id: str,
+    notebook_name: str,
+    raw_bytes: bytes,
+    app_name: str,
+    deploy_targets: list[str],
+    enable_sandbox: bool,
+    settings: Settings,
+    llm_client: LLMClient,
+    store: JobStore,
+) -> dict[str, Any]:
+    """Execute the LangGraph pipeline while streaming live node updates into SQLite."""
+    initial_state = {
+        "job_id": job_id,
+        "notebook_name": notebook_name,
+        "raw_bytes": raw_bytes,
+        "app_name": app_name,
+        "deploy_targets": deploy_targets,
+        "max_repair_retries": settings.max_repair_retries,
+        "workspaces_dir": str(settings.workspaces_dir),
+        "enable_sandbox_verify": enable_sandbox,
+        "sandbox_image": settings.sandbox_image,
+        "sandbox_timeout_seconds": settings.sandbox_timeout_seconds,
+    }
+    graph = build_pipeline_graph(llm_client=llm_client)
+    merged_state: dict[str, Any] = dict(initial_state)
+    store.update_stage(job_id, "ingest", ["queued: pipeline worker started"], status="running")
+
+    try:
+        for update in graph.stream(initial_state, stream_mode="updates"):
+            for node_name, delta in update.items():
+                if isinstance(delta, dict):
+                    merged_state.update(delta)
+                    store.update_stage(
+                        job_id,
+                        node_name,
+                        list(merged_state.get("stage_logs", [])),
+                        status="running",
+                        warnings=list(merged_state.get("warnings", [])),
+                    )
+        diff_report: DiffReport = merged_state["diff_report"]
+        generated_files = sorted(
+            set(merged_state.get("files", {}).keys())
+            | set(merged_state.get("binary_files", {}).keys())
+        )
+        store.complete_job(
+            job_id=job_id,
+            status=merged_state["status"],
+            stage_logs=list(merged_state.get("stage_logs", [])),
+            generated_files=generated_files,
+            diff_report=diff_report,
+        )
+        _metrics.record_job_status(merged_state["status"])
+        return merged_state
+    except Exception as exc:
+        safe_msg = (
+            str(exc)
+            if isinstance(exc, (NotebookIngestionError, RuntimeError, ValueError))
+            else f"Pipeline execution failed: {type(exc).__name__}"
+        )
+        logs = list(merged_state.get("stage_logs", []))
+        logs.append(f"error: {safe_msg}")
+        store.fail_job(job_id, safe_msg, stage_logs=logs)
+        _metrics.record_job_status("failed")
+        log_json_event("job_failed", job_id=job_id, error=safe_msg)
+        raise
+
+
+def _poll_ci_until_done(
+    job_id: str,
+    token: SecretStr,
+    repo: str,
+    branch_name: str,
+    head_sha: str | None,
+    store: JobStore,
+    max_polls: int = 60,
+    interval_seconds: float = 10.0,
+) -> None:
+    import time
+
+    for _ in range(max_polls):
+        time.sleep(interval_seconds)
+        rec = store.get_job(job_id)
+        if rec is None or rec.get("status") != "awaiting_ci":
+            return
+        try:
+            res = get_branch_ci_status(token, repo, branch_name, head_sha=head_sha)
+        except Exception:
+            continue
+        if res.ci_status == "pending":
+            store.update_ci_state(
+                job_id=job_id,
+                status="awaiting_ci",
+                current_stage="ci_cd",
+                ci_status="pending",
+                ci_summary=res.summary,
+                ci_run_url=res.run_url,
+            )
+            continue
+        if res.ci_status == "passed":
+            store.update_ci_state(
+                job_id=job_id,
+                status="ci_passed",
+                current_stage="ci_passed",
+                ci_status="passed",
+                ci_summary=res.summary,
+                ci_run_url=res.run_url,
+                append_log="ci_cd: all GitHub Actions checks passed — download and merge unlocked",
+            )
+            return
+        if res.ci_status == "failed":
+            store.update_ci_state(
+                job_id=job_id,
+                status="ci_failed",
+                current_stage="ci_failed",
+                ci_status="failed",
+                ci_summary=res.summary,
+                ci_run_url=res.run_url,
+                append_log="ci_cd: GitHub Actions check failed — completion blocked until resolved",
+            )
+            return
+
+
+def _poll_main_deploy_until_done(
+    job_id: str,
+    token: SecretStr,
+    repo: str,
+    base_branch: str,
+    merge_sha: str | None,
+    store: JobStore,
+    max_polls: int = 90,
+    interval_seconds: float = 10.0,
+) -> None:
+    import time
+
+    for _ in range(max_polls):
+        time.sleep(interval_seconds)
+        rec = store.get_job(job_id)
+        if rec is None or rec.get("status") != "deploying":
+            return
+        try:
+            res = get_branch_ci_status(
+                token, repo, base_branch, head_sha=merge_sha, event="push"
+            )
+        except Exception:
+            continue
+        if res.ci_status == "pending":
+            store.update_ci_state(
+                job_id=job_id,
+                status="deploying",
+                current_stage="deploy",
+                ci_status="deploying",
+                ci_summary=res.summary,
+                ci_run_url=res.run_url,
+            )
+            continue
+        if res.ci_status == "passed":
+            store.update_ci_state(
+                job_id=job_id,
+                status="deployed",
+                current_stage="done",
+                ci_status="passed",
+                ci_summary=res.summary,
+                ci_run_url=res.run_url,
+                ci_gate_active=False,
+                append_log="deploy: main workflow (test -> build-and-push -> deploy) succeeded",
+            )
+            _metrics.record_job_status("deployed")
+            return
+        if res.ci_status == "failed":
+            store.update_ci_state(
+                job_id=job_id,
+                status="deploy_failed",
+                current_stage="deploy_failed",
+                ci_status="failed",
+                ci_summary=res.summary,
+                ci_run_url=res.run_url,
+                append_log="deploy: main workflow failed during build-and-push or deploy",
+            )
+            _metrics.record_job_status("deploy_failed")
+            return
+
+
+@app.get("/", response_class=HTMLResponse)
+def web_ui() -> HTMLResponse:
+    index_path = STATIC_DIR / "index.html"
+    if not index_path.exists():
+        raise HTTPException(status_code=404, detail="Web UI assets not found.")
+    return HTMLResponse(index_path.read_text(encoding="utf-8"))
+
+
+@app.get("/health", response_model=HealthResponse)
+def health(settings: Settings = Depends(get_settings)) -> HealthResponse:
+    return HealthResponse(status="ok", version=settings.app_version)
+
+
+@app.get("/ready")
+def readiness(store: JobStore = Depends(get_job_store)) -> dict[str, Any]:
+    db_ok = store.ping()
+    if not db_ok:
+        raise HTTPException(status_code=503, detail="Database is not ready.")
+    return {"status": "ready", "database": "ok"}
+
+
+@app.get("/metrics", response_class=PlainTextResponse)
+def metrics() -> PlainTextResponse:
+    return PlainTextResponse(
+        _metrics.render_prometheus(),
+        media_type="text/plain; version=0.0.4; charset=utf-8",
+    )
+
+
+@app.post("/api/v1/auth/register", response_model=AuthSessionResponse)
+def auth_register(
+    payload: AuthRegisterRequest,
+    request: Request,
+    response: Response,
+    settings: Settings = Depends(get_settings),
+    store: JobStore = Depends(get_job_store),
+) -> AuthSessionResponse:
+    if not settings.allow_self_signup:
+        raise HTTPException(status_code=403, detail="Self-registration is disabled.")
+    display_name = payload.display_name.strip()
+    if not display_name or len(display_name) > 60:
+        raise HTTPException(status_code=400, detail="display_name must be 1-60 characters.")
+    client_ip = request.client.host if request.client else "unknown"
+    _enforce_rate_limit(_upload_limiter, f"register:{client_ip}", settings.upload_rate_limit_per_min)
+
+    tenant_id = f"u_{uuid.uuid4().hex[:12]}"
+    raw_key = generate_api_key()
+    store.create_api_key(
+        key_hash=hash_api_key(raw_key),
+        tenant_id=tenant_id,
+        display_name=display_name,
+        is_admin=False,
+    )
+    _set_session_cookie(response, request, raw_key)
+    return AuthSessionResponse(
+        tenant_id=tenant_id,
+        display_name=display_name,
+        is_admin=False,
+        api_key=raw_key,
+    )
+
+
+@app.post("/api/v1/auth/login", response_model=AuthSessionResponse)
+def auth_login(
+    payload: AuthLoginRequest,
+    request: Request,
+    response: Response,
+    settings: Settings = Depends(get_settings),
+    store: JobStore = Depends(get_job_store),
+) -> AuthSessionResponse:
+    principal = authenticate_api_key(payload.api_key, store, settings.admin_api_key)
+    if principal is None:
+        raise HTTPException(status_code=401, detail="Invalid API key.")
+    _set_session_cookie(response, request, payload.api_key.strip())
+    return AuthSessionResponse(
+        tenant_id=principal.tenant_id,
+        display_name=principal.display_name,
+        is_admin=principal.is_admin,
+    )
+
+
+@app.post("/api/v1/auth/logout")
+def auth_logout(response: Response) -> dict[str, bool]:
+    response.delete_cookie(SESSION_COOKIE_NAME)
+    return {"logged_out": True}
+
+
+@app.get("/api/v1/auth/me", response_model=AuthSessionResponse)
+def auth_me(principal: TenantPrincipal = Depends(get_current_principal)) -> AuthSessionResponse:
+    return AuthSessionResponse(
+        tenant_id=principal.tenant_id,
+        display_name=principal.display_name,
+        is_admin=principal.is_admin,
+    )
+
+
+@app.post("/api/v1/auth/llm/connect", response_model=LLMConnectResponse)
+def connect_tenant_llm(
+    payload: LLMConnectRequest,
+    principal: TenantPrincipal = Depends(get_current_principal),
+) -> LLMConnectResponse:
+    api_key = payload.api_key.strip()
+    if not api_key:
+        raise HTTPException(status_code=400, detail="api_key cannot be empty.")
+    base_url = payload.base_url.strip().rstrip("/")
+    if not base_url.startswith(("https://", "http://")):
+        raise HTTPException(status_code=400, detail="base_url must start with https:// or http://.")
+    model = payload.model.strip() or "gpt-4o-mini"
+    _vault.set_llm(
+        tenant_id=principal.tenant_id,
+        api_key=SecretStr(api_key),
+        base_url=base_url,
+        model=model,
+        provider=payload.provider.strip() or "openai-compatible",
+    )
+    return LLMConnectResponse(
+        configured=True,
+        provider=payload.provider.strip() or "openai-compatible",
+        model=model,
+        base_url=base_url,
+    )
+
+
+@app.post("/api/v1/auth/llm/disconnect")
+def disconnect_tenant_llm(
+    principal: TenantPrincipal = Depends(get_current_principal),
+) -> dict[str, bool]:
+    _vault.clear_llm(principal.tenant_id)
+    return {"configured": False}
+
+
+@app.get("/api/v1/pipeline/config")
+def pipeline_config(
+    settings: Settings = Depends(get_settings),
+    principal: TenantPrincipal | None = Depends(get_optional_principal),
+) -> dict[str, Any]:
+    """Expose non-secret UI capability flags scoped to the current tenant."""
+    if principal is not None:
+        byok_llm = _vault.get_llm(principal.tenant_id)
+        if byok_llm is not None:
+            llm_configured = True
+            llm_model = byok_llm["model"]
+            llm_provider = byok_llm["provider"]
+            llm_source = "byok"
+        elif principal.is_admin and _has_secret(settings.llm_api_key):
+            llm_configured = True
+            llm_model = settings.llm_model
+            llm_provider = settings.llm_provider
+            llm_source = "env"
+        elif _has_secret(settings.llm_api_key):
+            llm_configured = True
+            llm_model = settings.llm_model
+            llm_provider = settings.llm_provider
+            llm_source = "env"
+        else:
+            llm_configured = False
+            llm_model = settings.llm_model
+            llm_provider = settings.llm_provider
+            llm_source = None
+        token, repo, base_branch, login, gh_source = _resolve_github_config(principal, settings)
+    else:
+        llm_configured = _has_secret(settings.llm_api_key)
+        llm_model = settings.llm_model
+        llm_provider = settings.llm_provider
+        llm_source = "env" if llm_configured else None
+        token, repo, base_branch, login, gh_source = None, None, "main", None, None
+
+    return {
+        "app_name": settings.app_name,
+        "version": settings.app_version,
+        "auth_mode": settings.auth_mode,
+        "allow_self_signup": settings.allow_self_signup,
+        "authenticated": principal is not None,
+        "tenant_id": principal.tenant_id if principal else None,
+        "display_name": principal.display_name if principal else None,
+        "llm_provider": llm_provider,
+        "llm_model": llm_model,
+        "llm_configured": llm_configured,
+        "llm_source": llm_source,
+        "github_configured": bool(_has_secret(token) and repo),
+        "github_repo": repo,
+        "github_base_branch": base_branch,
+        "github_login": login,
+        "github_source": gh_source,
+        "sandbox_default": settings.enable_sandbox_verify,
+        "sandbox_image": settings.sandbox_image,
+        "max_upload_mb": round(settings.max_upload_bytes / (1024 * 1024), 1),
+    }
+
+
+@app.post("/api/v1/pipeline/github/connect", response_model=GitHubConnectResponse)
+def connect_github(
+    payload: GitHubConnectRequest,
+    principal: TenantPrincipal = Depends(get_current_principal),
+) -> GitHubConnectResponse:
+    token_str = payload.github_token.strip()
+    if not token_str:
+        raise HTTPException(status_code=400, detail="github_token cannot be empty.")
+    secret = SecretStr(token_str)
+    try:
+        info = verify_github_connection(
+            github_token=secret,
+            github_repo=payload.github_repo.strip(),
+            base_branch=payload.github_base_branch.strip() or "main",
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except httpx.HTTPStatusError as exc:
+        code = exc.response.status_code
+        hint = " Check token scopes (Contents, Pull requests, Workflows, Actions)." if code in {401, 403, 404} else ""
+        raise HTTPException(status_code=502, detail=f"GitHub verification returned HTTP {code}.{hint}") from exc
+    except httpx.HTTPError as exc:
+        raise HTTPException(status_code=502, detail=f"GitHub connection failed: {type(exc).__name__}") from exc
+
+    if not info.can_push:
+        raise HTTPException(
+            status_code=403,
+            detail=f"Token for @{info.login} lacks push permission on {info.repo}.",
+        )
+
+    _vault.set_github(
+        tenant_id=principal.tenant_id,
+        token=secret,
+        repo=info.repo,
+        base_branch=info.base_branch,
+        login=info.login,
+    )
+    return GitHubConnectResponse(
+        connected=True,
+        repo=info.repo,
+        base_branch=info.base_branch,
+        login=info.login,
+        can_push=info.can_push,
+    )
+
+
+@app.post("/api/v1/pipeline/github/disconnect")
+def disconnect_github(
+    principal: TenantPrincipal = Depends(get_current_principal),
+) -> dict[str, bool]:
+    _vault.clear_github(principal.tenant_id)
+    return {"connected": False}
+
+
+@app.get("/api/v1/pipeline/graph")
+def pipeline_graph() -> dict[str, str]:
+    """Return the compiled LangGraph Mermaid flowchart."""
+    return {"mermaid": get_pipeline_mermaid()}
+
+
+@app.post("/api/v1/pipeline/upload", response_model=UploadResponse)
+async def upload_notebook(
+    response: Response,
+    file: UploadFile = File(...),
+    sync: bool = Query(default=False, description="Set true to block until completion (200 OK)."),
+    app_name: str = Form(default="mlops-service"),
+    deploy_targets: str = Form(default="azure,ghcr"),
+    enable_sandbox: bool | None = Form(default=None),
+    principal: TenantPrincipal = Depends(get_current_principal),
+    settings: Settings = Depends(get_settings),
+    fallback_llm: LLMClient = Depends(get_llm_dependency),
+    store: JobStore = Depends(get_job_store),
+) -> UploadResponse:
+    _enforce_rate_limit(
+        _upload_limiter, f"upload:{principal.tenant_id}", settings.upload_rate_limit_per_min
+    )
+    if not file.filename or not file.filename.lower().endswith(ALLOWED_EXTENSIONS):
+        raise HTTPException(
+            status_code=400,
+            detail="Only .ipynb, .pkl, and .zip files are supported.",
+        )
+    if not APP_NAME_RE.match(app_name):
+        raise HTTPException(
+            status_code=400,
+            detail="Invalid app_name (use letters, digits, hyphens, or underscores; max 49 chars).",
+        )
+    try:
+        parsed_targets = _parse_deploy_targets(deploy_targets)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    raw_bytes = await file.read(settings.max_upload_bytes + 1)
+    if not raw_bytes:
+        raise HTTPException(status_code=400, detail="Uploaded file is empty.")
+    if len(raw_bytes) > settings.max_upload_bytes:
+        raise HTTPException(
+            status_code=413,
+            detail=f"Uploaded file exceeds limit of {settings.max_upload_bytes} bytes.",
+        )
+
+    llm_client = _resolve_llm_client(principal, settings, fallback_llm)
+    if isinstance(llm_client, OpenAICompatibleLLMClient) and not llm_client.is_configured:
+        raise HTTPException(
+            status_code=503,
+            detail="LLM_API_KEY is not configured. Click 'Configure LLM' to add your own API key (BYOK).",
+        )
+
+    lower_name = file.filename.lower()
+    try:
+        if lower_name.endswith(".pkl"):
+            parse_pickle_bytes(raw_bytes, filename=file.filename)
+            input_type = "pkl"
+        elif lower_name.endswith(".zip"):
+            parse_project_zip_bytes(raw_bytes, filename=file.filename)
+            input_type = "zip"
+        else:
+            parse_notebook_bytes(raw_bytes, filename=file.filename)
+            input_type = "ipynb"
+    except NotebookIngestionError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    job_id = uuid.uuid4().hex[:12]
+    use_sandbox = settings.enable_sandbox_verify if enable_sandbox is None else enable_sandbox
+    store.create_job(
+        job_id=job_id,
+        notebook_name=file.filename,
+        status="queued",
+        owner_id=principal.tenant_id,
+    )
+    _metrics.record_upload(input_type)
+
+    if sync:
+        try:
+            final_state = _run_pipeline_job(
+                job_id=job_id,
+                notebook_name=file.filename,
+                raw_bytes=raw_bytes,
+                app_name=app_name,
+                deploy_targets=parsed_targets,
+                enable_sandbox=use_sandbox,
+                settings=settings,
+                llm_client=llm_client,
+                store=store,
+            )
+        except NotebookIngestionError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        except RuntimeError as exc:
+            raise HTTPException(status_code=500, detail=str(exc)) from exc
+        except Exception as exc:
+            raise HTTPException(
+                status_code=500,
+                detail=f"Pipeline execution failed: {type(exc).__name__}",
+            ) from exc
+
+        return UploadResponse(
+            job_id=job_id,
+            status=final_state["status"],
+            generated_files=sorted(
+                set(final_state["files"].keys())
+                | set(final_state.get("binary_files", {}).keys())
+            ),
+            diff_report=final_state["diff_report"],
+        )
+
+    executor = _get_executor(settings.max_worker_threads)
+
+    def _safe_worker() -> None:
+        try:
+            _run_pipeline_job(
+                job_id=job_id,
+                notebook_name=file.filename or "notebook.ipynb",
+                raw_bytes=raw_bytes,
+                app_name=app_name,
+                deploy_targets=parsed_targets,
+                enable_sandbox=use_sandbox,
+                settings=settings,
+                llm_client=llm_client,
+                store=store,
+            )
+        except Exception:
+            return
+
+    executor.submit(_safe_worker)
+    response.status_code = 202
+    return UploadResponse(
+        job_id=job_id,
+        status="queued",
+        message="Pipeline job accepted. Poll /jobs/{job_id} or stream /jobs/{job_id}/events.",
+    )
+
+
+@app.get("/api/v1/pipeline/jobs", response_model=list[JobSummary])
+def list_jobs(
+    principal: TenantPrincipal = Depends(get_current_principal),
+    settings: Settings = Depends(get_settings),
+    store: JobStore = Depends(get_job_store),
+) -> list[JobSummary]:
+    _enforce_rate_limit(_api_limiter, f"api:{principal.tenant_id}", settings.rate_limit_per_min)
+    seen: set[str] = set()
+    summaries: list[JobSummary] = []
+
+    owner_filter = None if principal.is_admin else principal.tenant_id
+    for rec in store.list_jobs(limit=50, owner_id=owner_filter):
+        seen.add(rec["job_id"])
+        diff = rec.get("diff_report")
+        summaries.append(
+            JobSummary(
+                job_id=rec["job_id"],
+                notebook_name=rec["notebook_name"],
+                status=rec["status"],
+                current_stage=rec["current_stage"],
+                updated_at=rec["updated_at"],
+                judge_score=diff.judge_score if diff else None,
+                ci_status=rec.get("ci_status"),
+                owner_id=rec.get("owner_id"),
+            )
+        )
+
+    if principal.is_admin and settings.workspaces_dir.exists():
+        for child in sorted(settings.workspaces_dir.iterdir(), reverse=True):
+            if not child.is_dir() or child.name in seen:
+                continue
+            try:
+                validate_job_id(child.name)
+                state = load_job_state(settings.workspaces_dir, child.name)
+            except (ValueError, FileNotFoundError):
+                continue
+            meta = state["meta"]
+            diff = state["diff_report"]
+            summaries.append(
+                JobSummary(
+                    job_id=child.name,
+                    notebook_name=f"{child.name}.ipynb",
+                    status=meta["status"],
+                    current_stage="done",
+                    updated_at=str(child.stat().st_mtime),
+                    judge_score=diff.judge_score,
+                    owner_id="local",
+                )
+            )
+    return summaries
+
+
+@app.get("/api/v1/pipeline/jobs/{job_id}", response_model=JobStatusResponse)
+def get_job_status(
+    job_id: str,
+    principal: TenantPrincipal = Depends(get_current_principal),
+    settings: Settings = Depends(get_settings),
+    store: JobStore = Depends(get_job_store),
+) -> JobStatusResponse:
+    try:
+        validate_job_id(job_id)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    record = store.get_job(job_id)
+    if record is not None:
+        _assert_job_access(record, principal)
+        previews: dict[str, str] = {}
+        diff_report: DiffReport | None = record["diff_report"]
+        if record["status"] in PREVIEWABLE_STATUSES:
+            try:
+                disk = load_job_state(settings.workspaces_dir, job_id)
+                previews = disk["previews"]
+                diff_report = disk["diff_report"]
+            except FileNotFoundError:
+                pass
+        return JobStatusResponse(
+            job_id=job_id,
+            status=record["status"],
+            current_stage=record["current_stage"],
+            notebook_name=record["notebook_name"],
+            error=record["error"],
+            stage_logs=record["stage_logs"],
+            warnings=diff_report.warnings if diff_report else record["warnings"],
+            generated_files=record["generated_files"],
+            file_previews=previews,
+            diff_report=diff_report,
+            pr_url=record.get("pr_url"),
+            pr_number=record.get("pr_number"),
+            branch_name=record.get("branch_name"),
+            head_sha=record.get("head_sha"),
+            ci_status=record.get("ci_status"),
+            ci_summary=record.get("ci_summary", []),
+            ci_run_url=record.get("ci_run_url"),
+            ci_gate_active=record.get("ci_gate_active", False),
+        )
+
+    if not principal.is_admin:
+        raise HTTPException(status_code=404, detail=f"Job {job_id} not found")
+    try:
+        state = load_job_state(settings.workspaces_dir, job_id)
+    except FileNotFoundError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+    meta = state["meta"]
+    diff_report = state["diff_report"]
+    return JobStatusResponse(
+        job_id=job_id,
+        status=meta["status"],
+        current_stage="done",
+        stage_logs=meta.get("stage_logs", []),
+        warnings=diff_report.warnings,
+        generated_files=meta.get("generated_files", []),
+        file_previews=state["previews"],
+        diff_report=diff_report,
+    )
+
+
+@app.get("/api/v1/pipeline/jobs/{job_id}/events")
+async def stream_job_events(
+    job_id: str,
+    principal: TenantPrincipal = Depends(get_current_principal),
+    settings: Settings = Depends(get_settings),
+    store: JobStore = Depends(get_job_store),
+) -> StreamingResponse:
+    try:
+        validate_job_id(job_id)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    rec = store.get_job(job_id)
+    if rec is not None:
+        _assert_job_access(rec, principal)
+    else:
+        if not principal.is_admin:
+            raise HTTPException(status_code=404, detail=f"Job {job_id} not found")
+        try:
+            load_job_state(settings.workspaces_dir, job_id)
+        except FileNotFoundError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+    async def _event_gen() -> AsyncIterator[str]:
+        last_payload = ""
+        for _ in range(480):
+            current = store.get_job(job_id)
+            if current is None:
+                disk = load_job_state(settings.workspaces_dir, job_id)
+                payload = {
+                    "job_id": job_id,
+                    "status": disk["meta"]["status"],
+                    "current_stage": "done",
+                    "stage_logs": disk["meta"].get("stage_logs", []),
+                    "error": None,
+                }
+                yield f"event: complete\ndata: {json.dumps(payload)}\n\n"
+                return
+
+            payload = {
+                "job_id": job_id,
+                "status": current["status"],
+                "current_stage": current["current_stage"],
+                "stage_logs": current["stage_logs"],
+                "error": current["error"],
+            }
+            serialized = json.dumps(payload)
+            if serialized != last_payload:
+                last_payload = serialized
+                event_name = "complete" if current["status"] in TERMINAL_STATUSES else "update"
+                yield f"event: {event_name}\ndata: {serialized}\n\n"
+                if current["status"] in TERMINAL_STATUSES:
+                    return
+            await asyncio.sleep(0.25)
+
+    return StreamingResponse(
+        _event_gen(),
+        media_type="text/event-stream",
+        headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
+    )
+
+
+@app.get("/api/v1/pipeline/jobs/{job_id}/files/{file_path:path}")
+def get_job_file_content(
+    job_id: str,
+    file_path: str,
+    principal: TenantPrincipal = Depends(get_current_principal),
+    settings: Settings = Depends(get_settings),
+    store: JobStore = Depends(get_job_store),
+) -> dict[str, Any]:
+    try:
+        validate_job_id(job_id)
+        rec = store.get_job(job_id)
+        if rec is not None:
+            _assert_job_access(rec, principal)
+        elif not principal.is_admin:
+            raise HTTPException(status_code=404, detail=f"Job {job_id} not found")
+        content, is_binary, size = read_workspace_file(settings.workspaces_dir, job_id, file_path)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except FileNotFoundError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    return {
+        "job_id": job_id,
+        "path": file_path,
+        "content": content,
+        "is_binary": is_binary,
+        "lines": len(content.splitlines()),
+        "bytes": size,
+    }
+
+
+@app.get("/api/v1/pipeline/jobs/{job_id}/download")
+def download_job_archive(
+    job_id: str,
+    principal: TenantPrincipal = Depends(get_current_principal),
+    settings: Settings = Depends(get_settings),
+    store: JobStore = Depends(get_job_store),
+) -> FileResponse:
+    try:
+        validate_job_id(job_id)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    rec = store.get_job(job_id)
+    if rec is not None:
+        _assert_job_access(rec, principal)
+    elif not principal.is_admin:
+        raise HTTPException(status_code=404, detail=f"Job {job_id} not found")
+    if rec and rec.get("ci_gate_active") and rec.get("ci_status") != "passed":
+        raise HTTPException(
+            status_code=409,
+            detail=f"Download locked until GitHub CI/CD checks pass (current status: {rec.get('ci_status')}).",
+        )
+
+    try:
+        zip_path = create_workspace_zip(settings.workspaces_dir, job_id)
+    except FileNotFoundError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+    return FileResponse(
+        path=zip_path,
+        media_type="application/zip",
+        filename=f"{job_id}-mlops-repo.zip",
+    )
+
+
+@app.post("/api/v1/pipeline/jobs/{job_id}/deploy", response_model=DeployResponse)
+def deploy_job_to_github(
+    job_id: str,
+    payload: DeployRequest,
+    principal: TenantPrincipal = Depends(get_current_principal),
+    settings: Settings = Depends(get_settings),
+    store: JobStore = Depends(get_job_store),
+) -> DeployResponse:
+    if not payload.confirm:
+        raise HTTPException(
+            status_code=400,
+            detail="Deployment requires explicit confirmation (confirm=true).",
+        )
+    token, repo, base_branch, _, _ = _resolve_github_config(principal, settings)
+    if not _has_secret(token) or not repo:
+        raise HTTPException(
+            status_code=400,
+            detail="Connect GitHub first (or set GITHUB_TOKEN and GITHUB_REPO in .env).",
+        )
+    assert token is not None
+
+    try:
+        validate_job_id(job_id)
+        rec = store.get_job(job_id)
+        if rec is not None:
+            _assert_job_access(rec, principal)
+        elif not principal.is_admin:
+            raise HTTPException(status_code=404, detail=f"Job {job_id} not found")
+        state = load_job_state(settings.workspaces_dir, job_id)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except FileNotFoundError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+    branch_name = payload.branch_name or f"mlops/job-{job_id}"
+    pr_title = payload.pr_title or f"chore(mlops): scaffold service for job {job_id}"
+
+    try:
+        result = publish_workspace_to_github(
+            project_dir=state["project_dir"],
+            github_token=token,
+            github_repo=repo,
+            base_branch=base_branch,
+            branch_name=branch_name,
+            pr_title=pr_title,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except httpx.HTTPStatusError as exc:
+        raise HTTPException(
+            status_code=502,
+            detail=f"GitHub API returned HTTP {exc.response.status_code}.",
+        ) from exc
+    except httpx.HTTPError as exc:
+        raise HTTPException(
+            status_code=502,
+            detail=f"GitHub API request failed: {type(exc).__name__}",
+        ) from exc
+
+    store.ensure_job_from_disk(
+        job_id=job_id,
+        notebook_name=f"{job_id}.ipynb",
+        status=state["meta"]["status"],
+        stage_logs=state["meta"].get("stage_logs", []),
+        generated_files=state["meta"].get("generated_files", []),
+        diff_report=state["diff_report"],
+    )
+
+    if payload.gate_on_ci:
+        store.update_ci_state(
+            job_id=job_id,
+            status="awaiting_ci",
+            current_stage="ci_cd",
+            ci_status="pending",
+            pr_url=result.pr_url,
+            pr_number=result.pr_number,
+            branch_name=result.branch_name,
+            head_sha=result.head_sha,
+            ci_summary=[],
+            ci_gate_active=True,
+            append_log=f"ci_cd: opened PR #{result.pr_number}; waiting for GitHub Actions to pass",
+        )
+        _get_executor(settings.max_worker_threads).submit(
+            _poll_ci_until_done,
+            job_id,
+            token,
+            repo,
+            result.branch_name,
+            result.head_sha,
+            store,
+        )
+        return DeployResponse(
+            job_id=job_id,
+            status="awaiting_ci",
+            branch_name=result.branch_name,
+            pr_url=result.pr_url,
+            pr_number=result.pr_number,
+            head_sha=result.head_sha,
+            ci_status="pending",
+            message=f"Opened PR #{result.pr_number} on {repo}. Download and completion locked until CI/CD passes.",
+        )
+
+    store.update_ci_state(
+        job_id=job_id,
+        status="completed",
+        current_stage="done",
+        ci_status="not_gated",
+        pr_url=result.pr_url,
+        pr_number=result.pr_number,
+        branch_name=result.branch_name,
+        head_sha=result.head_sha,
+        ci_gate_active=False,
+        append_log=f"deploy: opened PR #{result.pr_number} on {repo}",
+    )
+    return DeployResponse(
+        job_id=job_id,
+        status="pr_opened",
+        branch_name=result.branch_name,
+        pr_url=result.pr_url,
+        pr_number=result.pr_number,
+        head_sha=result.head_sha,
+        ci_status="not_gated",
+        message=f"Opened pull request on {repo}",
+    )
+
+
+@app.get("/api/v1/pipeline/jobs/{job_id}/ci-status", response_model=CIStatusResponse)
+def refresh_ci_status(
+    job_id: str,
+    principal: TenantPrincipal = Depends(get_current_principal),
+    settings: Settings = Depends(get_settings),
+    store: JobStore = Depends(get_job_store),
+) -> CIStatusResponse:
+    try:
+        validate_job_id(job_id)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    rec = store.get_job(job_id)
+    if rec is None:
+        raise HTTPException(status_code=404, detail=f"Job {job_id} not found")
+    _assert_job_access(rec, principal)
+    branch_name = rec.get("branch_name")
+    if not branch_name:
+        return CIStatusResponse(
+            job_id=job_id,
+            status=rec["status"],
+            ci_status=rec.get("ci_status") or "not_started",
+            summary=rec.get("ci_summary", []),
+        )
+
+    token, repo, _, _, _ = _resolve_github_config(principal, settings)
+    if _has_secret(token) and repo and rec.get("ci_status") != "passed":
+        assert token is not None
+        try:
+            res = get_branch_ci_status(token, repo, branch_name, head_sha=rec.get("head_sha"))
+            new_status = rec["status"]
+            new_stage = rec["current_stage"]
+            log_line = None
+            if res.ci_status == "passed":
+                new_status, new_stage = "ci_passed", "ci_passed"
+                log_line = "ci_cd: all GitHub Actions checks passed — download and merge unlocked"
+            elif res.ci_status == "failed":
+                new_status, new_stage = "ci_failed", "ci_failed"
+                log_line = "ci_cd: GitHub Actions check failed — completion blocked until resolved"
+            elif rec.get("ci_gate_active"):
+                new_status, new_stage = "awaiting_ci", "ci_cd"
+
+            store.update_ci_state(
+                job_id=job_id,
+                status=new_status,
+                current_stage=new_stage,
+                ci_status=res.ci_status,
+                ci_summary=res.summary,
+                ci_run_url=res.run_url,
+                append_log=log_line,
+            )
+            rec = store.get_job(job_id) or rec
+        except httpx.HTTPStatusError as exc:
+            raise HTTPException(
+                status_code=502,
+                detail=f"GitHub Actions status check returned HTTP {exc.response.status_code}.",
+            ) from exc
+        except httpx.HTTPError as exc:
+            raise HTTPException(
+                status_code=502,
+                detail=f"GitHub API request failed: {type(exc).__name__}",
+            ) from exc
+
+    return CIStatusResponse(
+        job_id=job_id,
+        status=rec["status"],
+        ci_status=rec.get("ci_status") or "pending",
+        pr_url=rec.get("pr_url"),
+        pr_number=rec.get("pr_number"),
+        branch_name=rec.get("branch_name"),
+        ci_run_url=rec.get("ci_run_url"),
+        summary=rec.get("ci_summary", []),
+    )
+
+
+@app.post("/api/v1/pipeline/jobs/{job_id}/complete", response_model=DeployResponse)
+def complete_ci_gated_job(
+    job_id: str,
+    payload: CompleteJobRequest,
+    principal: TenantPrincipal = Depends(get_current_principal),
+    settings: Settings = Depends(get_settings),
+    store: JobStore = Depends(get_job_store),
+) -> DeployResponse:
+    if not payload.confirm:
+        raise HTTPException(status_code=400, detail="Completion requires confirm=true.")
+    try:
+        validate_job_id(job_id)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    rec = store.get_job(job_id)
+    if rec is None:
+        raise HTTPException(status_code=404, detail=f"Job {job_id} not found")
+    _assert_job_access(rec, principal)
+    if rec.get("ci_gate_active") and rec.get("ci_status") != "passed":
+        raise HTTPException(
+            status_code=409,
+            detail=f"Cannot complete job until GitHub CI/CD passes (current status: {rec.get('ci_status')}).",
+        )
+
+    msg = "Job finalized after CI/CD verification."
+    final_status = "completed"
+    final_stage = "done"
+    if payload.merge_pr:
+        token, repo, base_branch, _, _ = _resolve_github_config(principal, settings)
+        pr_number = rec.get("pr_number")
+        if not _has_secret(token) or not repo or not pr_number:
+            raise HTTPException(
+                status_code=400,
+                detail="Active GitHub connection and open PR number are required to merge.",
+            )
+        assert token is not None
+        try:
+            merge_data = merge_pull_request(
+                github_token=token,
+                github_repo=repo,
+                pr_number=int(pr_number),
+                commit_title=f"chore(mlops): merge verified service for job {job_id}",
+            )
+            merge_sha = str(merge_data.get("sha") or "") or None
+            msg = f"Squash-merged PR #{pr_number} on {repo} after CI/CD passed."
+            final_status = "deploying"
+            final_stage = "deploy"
+            _get_executor(settings.max_worker_threads).submit(
+                _poll_main_deploy_until_done,
+                job_id,
+                token,
+                repo,
+                base_branch,
+                merge_sha,
+                store,
+            )
+        except httpx.HTTPStatusError as exc:
+            raise HTTPException(
+                status_code=502,
+                detail=f"GitHub PR merge returned HTTP {exc.response.status_code}.",
+            ) from exc
+        except httpx.HTTPError as exc:
+            raise HTTPException(
+                status_code=502,
+                detail=f"GitHub PR merge failed: {type(exc).__name__}",
+            ) from exc
+
+    store.update_ci_state(
+        job_id=job_id,
+        status=final_status,
+        current_stage=final_stage,
+        ci_status="deploying" if final_status == "deploying" else (rec.get("ci_status") or "passed"),
+        ci_gate_active=False,
+        append_log=f"complete: {msg}",
+    )
+    return DeployResponse(
+        job_id=job_id,
+        status=final_status,
+        branch_name=rec.get("branch_name"),
+        pr_url=rec.get("pr_url"),
+        pr_number=rec.get("pr_number"),
+        head_sha=rec.get("head_sha"),
+        ci_status="deploying" if final_status == "deploying" else (rec.get("ci_status") or "passed"),
+        message=msg,
+    )

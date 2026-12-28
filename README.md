@@ -1,0 +1,83 @@
+# ipynb-to-mlops-agent
+
+FastAPI control plane orchestrated with **LangGraph** that ingests a Jupyter Notebook (`.ipynb`), parses it safely without executing untrusted cells, refactors it into a modular MLOps repository with bounded AST/lint validation, a **14-check Judge**, optional **isolated Docker sandbox smoke verification**, SQLite-backed **async jobs + SSE live streaming**, and a built-in zero-CDN **Web UI**. Packages outputs with MLflow 2.x/3.x + DVC (`dvc.yaml`) + multi-stage non-root Docker + GitHub Actions (Azure OIDC), exporting a downloadable `.zip` or opening a GitHub Pull Request.
+
+## Architecture (LangGraph)
+
+`START -> ingest -> refactor -> validate <-> repair -> judge <-> repair -> sandbox -> package -> END`
+
+1. **Safe Ingestion (`ingest`):** Parses `.ipynb` with `nbformat` (stripping outputs, magics, Colab calls, paths, and GPU assumptions) **or** statically inspects uploaded `.pkl` model artifacts with `pickletools.genops()` (never unpickling untrusted code on the control plane; blocks dangerous executable globals like `os.system`, `subprocess`, `eval`/`exec`, and `__import__`, extracts framework/feature hints, and bundles validated artifacts at `models/model.pkl`). Emits `NotebookIR`.
+2. **AI Refactoring Agent (`refactor`):** Calls an OpenAI-compatible LLM (`LLM_PROVIDER`, `LLM_API_KEY`, `LLM_MAX_TOKENS`) to generate `src/data.py`, `src/train.py`, `src/predict.py`, `app/main.py`, and `tests/test_smoke.py`. Deterministic templates (`Dockerfile`, `.dockerignore`, `.dvcignore`, `dvc.yaml`, `requirements.txt`, `src/mlflow_utils.py`, `.github/workflows/ci-cd.yml`) are rendered separately and protected from LLM overrides.
+3. **Static & Security Validation (`validate`):** Checks path safety, AST syntax, forbidden patterns (`eval`/`exec`/`os.system`, leftover magics, `google.colab` imports, and hardcoded secrets).
+4. **14-Check Judge Gate (`judge`):** AST/YAML-verifies required artifacts, `GET /health` & `POST /predict` routes, MLflow import, Pydantic `BaseModel` schemas, zero leaked hardcoded paths, multi-stage non-root `Dockerfile`, valid parsed YAML OIDC + `environment: production` GitHub Actions (`azure/login@v2` step + `workflow_dispatch`), `test_*` smoke tests, normalized `requirements.txt` packages, no import-time `joblib/pickle/torch.load()`, Pydantic v2 validators / modern XGBoost args, FastAPI `lifespan` (no `@app.on_event`), no `.fit_transform()` leakage before `train_test_split()`, and robust `pd.to_datetime()` parsing (no `.str.split("/")`).
+5. **Bounded Self-Repair (`repair`):** Sends compact targeted repair prompts back to the LLM (up to `MAX_REPAIR_RETRIES=3`), merging partial fixes safely while protecting infra templates.
+6. **Isolated Sandbox Verification (`sandbox`):** When `ENABLE_SANDBOX_VERIFY=true`, executes `pytest -q tests/test_smoke.py` inside a locked-down ephemeral Docker container (`--network=none`, `--read-only`, `--cap-drop=ALL`, `--security-opt no-new-privileges`, `--user 10001:10001`, `--memory=512m`, `--cpus=1`, read-only repo mount).
+7. **Packaging (`package`):** Persists job state in SQLite (`workspaces/jobs.db`), writes isolated workspaces to `workspaces/<job_id>/`, emits `diff_report.json`, and builds a downloadable `.zip` archive (with optional GitHub PR publishing).
+
+## Running Locally (Docker Compose or Uvicorn)
+
+```bash
+cd ipynb-to-mlops-agent
+cp .env.example .env
+# Option A: Docker Compose
+docker compose up --build
+
+# Option B: Python venv
+python -m venv .venv
+source .venv/bin/activate
+pip install -r requirements.txt
+uvicorn app.main:app --reload --port 8000
+```
+
+## Enterprise / Cloud Multi-User Mode
+
+When hosted publicly (e.g., Azure Container Apps):
+- Set `AUTH_MODE=required` and `ALLOW_SELF_SIGNUP=true` (plus a random `ADMIN_API_KEY`).
+- Leave `LLM_API_KEY` empty so every user brings their own OpenAI-compatible key (**BYOK** — Groq, OpenAI, Azure OpenAI, Ollama) kept strictly in memory per tenant.
+- Each workspace receives an isolated tenant ID, SHA-256 hashed API key (`mlops_...`), HttpOnly session cookie, per-tenant sliding-window rate limits, and isolated job/GitHub access (`403` cross-tenant block).
+- Supports **`.ipynb`**, **`.pkl`** (statically inspected via `pickletools.genops()`), and **`.zip` multi-file project archives** (`.ipynb`, `.py`, `.pkl`, `requirements.txt`, zip-slip/zip-bomb protected, up to 25 MB).
+- Observability: structured JSON request logs with `X-Request-ID`, `GET /health` (liveness), `GET /ready` (DB readiness), and Prometheus `GET /metrics`.
+
+Open `http://127.0.0.1:8000/` for the built-in Web UI (drag-and-drop upload, live animated LangGraph flowchart over SSE, recent SQLite jobs, judge scorecard, file preview browser, `.zip` download, and GitHub PR modal).
+
+Run the offline test suite (uses mocked LLM responses):
+
+```bash
+pytest -v
+```
+
+## API Endpoints
+
+- `GET /` — Built-in zero-CDN Web UI
+- `GET /health` — Service health and version
+- `GET /api/v1/pipeline/config` — Non-secret UI capability flags
+- `GET /api/v1/pipeline/graph` — Compiled LangGraph Mermaid flowchart
+- `POST /api/v1/pipeline/upload` — Upload `.ipynb` (`multipart/form-data`, max 10 MB). Returns **`202 Accepted`** asynchronously by default (pass `?sync=true` for blocking `200 OK`).
+- `GET /api/v1/pipeline/jobs` — List recent jobs (SQLite + legacy workspace fallback)
+- `GET /api/v1/pipeline/jobs/{job_id}` — Job status, stage logs, warnings, judge/sandbox verdict, and file previews
+- `GET /api/v1/pipeline/jobs/{job_id}/events` — Server-Sent Events (`text/event-stream`) streaming live stage transitions
+- `GET /api/v1/pipeline/jobs/{job_id}/download` — Download packaged MLOps repo as `.zip`
+- `POST /api/v1/pipeline/jobs/{job_id}/deploy` — Push to a GitHub branch and open a PR (requires `confirm=true`, `GITHUB_TOKEN`, and `GITHUB_REPO`)
+
+## Multi-Cloud CI/CD Targets (GitHub GHCR, Azure & AWS)
+
+Select any combination of deployment targets (`deploy_targets=ghcr,azure,aws`) when uploading a notebook:
+- **PR runs (`pull_request`)** always execute `test` (`pytest -v`) safely without deploying.
+- **Merging to `main` (`push` / `workflow_dispatch`)** runs `test` followed by all selected build & deploy jobs:
+  - **GitHub Packages (`ghcr`):** Publishes `ghcr.io/<owner>/<repo>:<sha>` using the built-in `GITHUB_TOKEN` (`packages: write`) — zero extra secrets needed.
+  - **Azure Container Apps (`azure`):** OIDC (`azure/login@v2`) → ACR → Container Apps update (`environment: production`).
+  - **AWS App Runner / ECR (`aws`):** OIDC (`aws-actions/configure-aws-credentials@v4`) → ECR → App Runner update (`environment: production`).
+    - **Secrets:** `AWS_ROLE_ARN` (IAM role with GitHub OIDC trust policy, ECR push, and App Runner update permissions)
+    - **Variables:** `AWS_REGION`, `AWS_ECR_REPOSITORY`, `AWS_APPRUNNER_SERVICE_ARN`
+
+## Configuring Azure OIDC & GitHub Actions
+
+Generated repositories include `.github/workflows/ci-cd.yml` with least-privilege permissions (`contents: read` at workflow level, `id-token: write` scoped to `build-and-push` and `deploy`), **OIDC federated credentials** (`azure/login@v2`), `workflow_dispatch`, and a **manual approval gate** (`environment: production`):
+
+1. In Azure Entra ID, create an App Registration with Federated Credentials for your GitHub repository (`main` branch and `production` environment) and grant it `AcrPush` on your ACR + `Contributor` on your Azure Container App.
+   - **Important (GitHub immutable-ID OIDC claims):** Newer GitHub repos send `repo:<owner>@<owner_id>/<repo>@<repo_id>:ref:refs/heads/main` and `repo:<owner>@<owner_id>/<repo>@<repo_id>:environment:production` as the `sub` claim. If `azure/login@v2` returns `AADSTS700213`, copy the exact `subject claim` printed in the workflow log into your federated credentials.
+   - **Express environments:** Azure Container Apps express environments do not support system-assigned managed identity for ACR pulls; configure ACR credentials via `az containerapp create --registry-server ... --registry-username ... --registry-password ...` (or a user-assigned identity).
+2. In GitHub **Settings -> Secrets and variables -> Actions**:
+   - **Secrets:** `AZURE_CLIENT_ID`, `AZURE_TENANT_ID`, `AZURE_SUBSCRIPTION_ID`
+   - **Variables:** `AZURE_ACR_NAME`, `AZURE_CONTAINER_APP`, `AZURE_RESOURCE_GROUP`
+3. In GitHub **Settings -> Environments**, create an environment named `production` and optionally add **Required reviewers** to pause before deployment.
