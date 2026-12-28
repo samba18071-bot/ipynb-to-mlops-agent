@@ -1,6 +1,7 @@
 .env
 .env.*
 !.env.example
+!.env.selfhost.example
 workspaces/
 __pycache__/
 *.pyc

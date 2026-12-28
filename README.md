@@ -2,6 +2,11 @@
 
 FastAPI control plane orchestrated with **LangGraph** that ingests a Jupyter Notebook (`.ipynb`), parses it safely without executing untrusted cells, refactors it into a modular MLOps repository with bounded AST/lint validation, a **14-check Judge**, optional **isolated Docker sandbox smoke verification**, SQLite-backed **async jobs + SSE live streaming**, and a built-in zero-CDN **Web UI**. Packages outputs with MLflow 2.x/3.x + DVC (`dvc.yaml`) + multi-stage non-root Docker + GitHub Actions (Azure OIDC), exporting a downloadable `.zip` or opening a GitHub Pull Request.
 
+## Two Ways to Run: Hosted Cloud vs. Self-Hosted
+
+- **Hosted Cloud (Azure Container Apps — live):** https://ipynb-to-mlops-agent-app.politestone-56ec275d.centralindia.azurecontainerapps.io (`AUTH_MODE=required`, BYOK LLM keys, Azure Blob persistence).
+- **Self-Hosted (Your Mac / Linux / VPS / On-Prem):** Run your own isolated instance via `./scripts/self-host.sh` (supports SQLite simple mode, `--full` PostgreSQL + Redis + worker, `--team` auth, `--tls <domain>` Caddy HTTPS, and `--ollama <model>` fully offline). See [docs/SELF_HOSTING.md](docs/SELF_HOSTING.md).
+
 ## Architecture (LangGraph)
 
 `START -> ingest -> refactor -> validate <-> repair -> judge <-> repair -> sandbox -> package -> END`

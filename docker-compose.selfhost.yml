@@ -1,0 +1,33 @@
+# Self-hosted production override: pairs API + PostgreSQL + Redis + dedicated worker.
+# Usage:
+#   docker compose -f docker-compose.yml -f docker-compose.selfhost.yml --profile full up -d --build
+# Add `--profile tls` for automatic HTTPS via Caddy (requires DOMAIN in .env).
+
+services:
+  mlops-agent:
+    build:
+      context: .
+      dockerfile: Dockerfile
+      args:
+        REQUIREMENTS_FILE: requirements-prod.txt
+    environment:
+      AUTH_MODE: ${AUTH_MODE:-required}
+      DATABASE_URL: postgresql://mlops:${POSTGRES_PASSWORD:-changeme_local_only}@postgres:5432/mlops
+      REDIS_URL: redis://redis:6379/0
+      STORAGE_BACKEND: ${STORAGE_BACKEND:-local}
+      WORKSPACES_DIR: /app/workspaces
+      JOBS_DB_PATH: /app/workspaces/jobs.db
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+
+  mlops-worker:
+    environment:
+      DATABASE_URL: postgresql://mlops:${POSTGRES_PASSWORD:-changeme_local_only}@postgres:5432/mlops
+      REDIS_URL: redis://redis:6379/0
+      STORAGE_BACKEND: ${STORAGE_BACKEND:-local}
+      WORKSPACES_DIR: /app/workspaces
+    extra_hosts:
+      - "host.docker.internal:host-gateway"

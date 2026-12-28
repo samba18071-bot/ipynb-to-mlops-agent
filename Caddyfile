@@ -1,0 +1,19 @@
+{$DOMAIN:localhost} {
+	encode gzip
+
+	request_body {
+		max_size 30MB
+	}
+
+	header {
+		X-Content-Type-Options "nosniff"
+		X-Frame-Options "DENY"
+		Referrer-Policy "strict-origin-when-cross-origin"
+		-Server
+	}
+
+	# Keep SSE (/api/v1/pipeline/jobs/{id}/events) unbuffered.
+	reverse_proxy mlops-agent:8000 {
+		flush_interval -1
+	}
+}

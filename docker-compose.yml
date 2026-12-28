@@ -5,13 +5,15 @@ services:
     container_name: ipynb-to-mlops-agent
     restart: unless-stopped
     ports:
-      - "127.0.0.1:8000:8000"
+      - "${BIND_HOST:-127.0.0.1}:${APP_PORT:-8000}:8000"
     env_file:
       - .env
     environment:
-      AUTH_MODE: optional
+      AUTH_MODE: ${AUTH_MODE:-optional}
       WORKSPACES_DIR: /app/workspaces
       JOBS_DB_PATH: /app/workspaces/jobs.db
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
     volumes:
       - ./workspaces:/app/workspaces
     healthcheck:
@@ -20,6 +22,24 @@ services:
       timeout: 5s
       retries: 3
       start_period: 10s
+
+  # Optional automatic HTTPS reverse proxy: docker compose --profile tls up -d
+  caddy:
+    profiles: ["tls"]
+    image: caddy:2-alpine
+    restart: unless-stopped
+    ports:
+      - "80:80"
+      - "443:443"
+    environment:
+      DOMAIN: ${DOMAIN:-localhost}
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy_data:/data
+      - caddy_config:/config
+    depends_on:
+      mlops-agent:
+        condition: service_healthy
 
   # Full production-parity stack: docker compose --profile full up --build
   postgres:
@@ -74,3 +94,5 @@ services:
 
 volumes:
   pgdata:
+  caddy_data:
+  caddy_config:
