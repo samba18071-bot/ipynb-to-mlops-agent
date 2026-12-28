@@ -146,6 +146,14 @@ jobs:
             --name "${{ env.AZURE_CONTAINER_APP }}" \
             --resource-group "${{ env.AZURE_RESOURCE_GROUP }}" \
             --image "$IMAGE_URI"
+
+      - name: Verify live /health endpoint
+        run: |
+          FQDN=$(az containerapp show \
+            --name "${{ env.AZURE_CONTAINER_APP }}" \
+            --resource-group "${{ env.AZURE_RESOURCE_GROUP }}" \
+            --query "properties.configuration.ingress.fqdn" -o tsv)
+          curl -sf --retry 8 --retry-delay 5 --retry-all-errors "https://${FQDN}/health"
 {% endraw %}
 {% endif -%}
 {% if "aws" in targets %}

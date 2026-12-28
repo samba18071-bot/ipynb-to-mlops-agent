@@ -64,12 +64,14 @@ from src.packaging.git_ops import (
     verify_github_connection,
 )
 from src.packaging.job_store import JobStore
+from src.packaging.object_store import ObjectStore, build_object_store
 from src.packaging.workspace import (
     create_workspace_zip,
     load_job_state,
     read_workspace_file,
     validate_job_id,
 )
+from src.queue import RedisJobQueue
 
 STATIC_DIR = Path(__file__).resolve().parent / "static"
 APP_NAME_RE = re.compile(r"^[a-zA-Z0-9][a-zA-Z0-9_-]{0,48}$")
@@ -100,6 +102,7 @@ _executor_lock = threading.Lock()
 _executor: ThreadPoolExecutor | None = None
 _stores_lock = threading.Lock()
 _stores: dict[str, JobStore] = {}
+_obj_stores: dict[str, ObjectStore] = {}
 _vault = TenantSecretsVault()
 _api_limiter = SlidingWindowRateLimiter(window_seconds=60.0)
 _upload_limiter = SlidingWindowRateLimiter(window_seconds=60.0)
@@ -117,17 +120,66 @@ def _get_executor(max_workers: int = 2) -> ThreadPoolExecutor:
         return _executor
 
 
+def get_object_store(settings: Settings = Depends(get_settings)) -> ObjectStore:
+    key = f"{settings.storage_backend}:{settings.workspaces_dir}:{settings.azure_storage_container}:{settings.s3_bucket}"
+    with _stores_lock:
+        obj = _obj_stores.get(key)
+        if obj is None:
+            obj = build_object_store(
+                backend=settings.storage_backend,
+                workspaces_dir=settings.workspaces_dir,
+                azure_connection_string=settings.azure_storage_connection_string,
+                azure_container=settings.azure_storage_container,
+                s3_bucket=settings.s3_bucket,
+                s3_region=settings.s3_region,
+                s3_endpoint_url=settings.s3_endpoint_url,
+            )
+            _obj_stores[key] = obj
+        return obj
+
+
+def _snapshot_sqlite_to_object_store(store: JobStore, obj_store: ObjectStore) -> None:
+    if store.backend_name == "sqlite" and obj_store.backend_name != "local":
+        try:
+            if store._db_path.is_file():
+                obj_store.put_bytes(
+                    "system/jobs.db",
+                    store._db_path.read_bytes(),
+                    content_type="application/x-sqlite3",
+                )
+        except Exception as exc:
+            log_json_event("db_snapshot_error", error=type(exc).__name__)
+
+
 def get_job_store(settings: Settings = Depends(get_settings)) -> JobStore:
     target_db = (
         settings.jobs_db_path
         if settings.jobs_db_path != Path("workspaces/jobs.db")
         else settings.workspaces_dir / "jobs.db"
     )
-    db_key = str(target_db.resolve())
+    db_key = settings.database_url or str(target_db.resolve())
     with _stores_lock:
         store = _stores.get(db_key)
         if store is None:
-            store = JobStore(target_db)
+            if not settings.database_url and settings.storage_backend.lower() in {"azure", "s3"}:
+                try:
+                    tmp_obj = build_object_store(
+                        backend=settings.storage_backend,
+                        workspaces_dir=settings.workspaces_dir,
+                        azure_connection_string=settings.azure_storage_connection_string,
+                        azure_container=settings.azure_storage_container,
+                        s3_bucket=settings.s3_bucket,
+                        s3_region=settings.s3_region,
+                        s3_endpoint_url=settings.s3_endpoint_url,
+                    )
+                    if not target_db.exists():
+                        snapshot = tmp_obj.get_bytes("system/jobs.db")
+                        if snapshot:
+                            target_db.parent.mkdir(parents=True, exist_ok=True)
+                            target_db.write_bytes(snapshot)
+                except Exception as exc:
+                    log_json_event("db_restore_error", error=type(exc).__name__)
+            store = JobStore(target_db, database_url=settings.database_url)
             _stores[db_key] = store
         return store
 
@@ -302,8 +354,9 @@ def _run_pipeline_job(
     settings: Settings,
     llm_client: LLMClient,
     store: JobStore,
+    obj_store: ObjectStore | None = None,
 ) -> dict[str, Any]:
-    """Execute the LangGraph pipeline while streaming live node updates into SQLite."""
+    """Execute the LangGraph pipeline while streaming live node updates into SQLite/Postgres."""
     initial_state = {
         "job_id": job_id,
         "notebook_name": notebook_name,
@@ -344,6 +397,18 @@ def _run_pipeline_job(
             generated_files=generated_files,
             diff_report=diff_report,
         )
+        if obj_store is not None and obj_store.backend_name != "local":
+            zip_file = Path(merged_state.get("zip_path", ""))
+            if zip_file.is_file():
+                try:
+                    obj_store.put_bytes(
+                        f"jobs/{job_id}/{job_id}.zip",
+                        zip_file.read_bytes(),
+                        content_type="application/zip",
+                    )
+                except Exception as exc:
+                    log_json_event("artifact_upload_error", job_id=job_id, error=type(exc).__name__)
+            _snapshot_sqlite_to_object_store(store, obj_store)
         _metrics.record_job_status(merged_state["status"])
         return merged_state
     except Exception as exc:
@@ -489,11 +554,21 @@ def health(settings: Settings = Depends(get_settings)) -> HealthResponse:
 
 
 @app.get("/ready")
-def readiness(store: JobStore = Depends(get_job_store)) -> dict[str, Any]:
+def readiness(
+    settings: Settings = Depends(get_settings),
+    store: JobStore = Depends(get_job_store),
+    obj_store: ObjectStore = Depends(get_object_store),
+) -> dict[str, Any]:
     db_ok = store.ping()
     if not db_ok:
         raise HTTPException(status_code=503, detail="Database is not ready.")
-    return {"status": "ready", "database": "ok"}
+    return {
+        "status": "ready",
+        "database": "ok",
+        "db_backend": store.backend_name,
+        "storage_backend": obj_store.backend_name,
+        "queue_backend": "redis" if settings.redis_url else "thread",
+    }
 
 
 @app.get("/metrics", response_class=PlainTextResponse)
@@ -511,6 +586,7 @@ def auth_register(
     response: Response,
     settings: Settings = Depends(get_settings),
     store: JobStore = Depends(get_job_store),
+    obj_store: ObjectStore = Depends(get_object_store),
 ) -> AuthSessionResponse:
     if not settings.allow_self_signup:
         raise HTTPException(status_code=403, detail="Self-registration is disabled.")
@@ -528,6 +604,7 @@ def auth_register(
         display_name=display_name,
         is_admin=False,
     )
+    _snapshot_sqlite_to_object_store(store, obj_store)
     _set_session_cookie(response, request, raw_key)
     return AuthSessionResponse(
         tenant_id=tenant_id,
@@ -662,6 +739,9 @@ def pipeline_config(
         "sandbox_default": settings.enable_sandbox_verify,
         "sandbox_image": settings.sandbox_image,
         "max_upload_mb": round(settings.max_upload_bytes / (1024 * 1024), 1),
+        "db_backend": "postgres" if settings.database_url else "sqlite",
+        "storage_backend": settings.storage_backend.lower(),
+        "queue_backend": "redis" if settings.redis_url else "thread",
     }
 
 
@@ -737,6 +817,7 @@ async def upload_notebook(
     settings: Settings = Depends(get_settings),
     fallback_llm: LLMClient = Depends(get_llm_dependency),
     store: JobStore = Depends(get_job_store),
+    obj_store: ObjectStore = Depends(get_object_store),
 ) -> UploadResponse:
     _enforce_rate_limit(
         _upload_limiter, f"upload:{principal.tenant_id}", settings.upload_rate_limit_per_min
@@ -808,6 +889,7 @@ async def upload_notebook(
                 settings=settings,
                 llm_client=llm_client,
                 store=store,
+                obj_store=obj_store,
             )
         except NotebookIngestionError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
@@ -829,6 +911,30 @@ async def upload_notebook(
             diff_report=final_state["diff_report"],
         )
 
+    if settings.redis_url and isinstance(fallback_llm, OpenAICompatibleLLMClient) and _vault.get_llm(principal.tenant_id) is None:
+        input_key = f"inputs/{job_id}/{Path(file.filename).name}"
+        obj_store.put_bytes(input_key, raw_bytes)
+        RedisJobQueue(settings.redis_url, queue_name=settings.redis_queue_name).enqueue(
+            {
+                "job_id": job_id,
+                "notebook_name": file.filename,
+                "input_object_key": input_key,
+                "app_name": app_name,
+                "deploy_targets": parsed_targets,
+                "max_repair_retries": settings.max_repair_retries,
+                "enable_sandbox_verify": use_sandbox,
+                "sandbox_image": settings.sandbox_image,
+                "sandbox_timeout_seconds": settings.sandbox_timeout_seconds,
+            }
+        )
+        _snapshot_sqlite_to_object_store(store, obj_store)
+        response.status_code = 202
+        return UploadResponse(
+            job_id=job_id,
+            status="queued",
+            message="Enqueued on durable Redis worker queue.",
+        )
+
     executor = _get_executor(settings.max_worker_threads)
 
     def _safe_worker() -> None:
@@ -843,6 +949,7 @@ async def upload_notebook(
                 settings=settings,
                 llm_client=llm_client,
                 store=store,
+                obj_store=obj_store,
             )
         except Exception:
             return
@@ -1072,7 +1179,8 @@ def download_job_archive(
     principal: TenantPrincipal = Depends(get_current_principal),
     settings: Settings = Depends(get_settings),
     store: JobStore = Depends(get_job_store),
-) -> FileResponse:
+    obj_store: ObjectStore = Depends(get_object_store),
+):
     try:
         validate_job_id(job_id)
     except ValueError as exc:
@@ -1091,8 +1199,15 @@ def download_job_archive(
 
     try:
         zip_path = create_workspace_zip(settings.workspaces_dir, job_id)
-    except FileNotFoundError as exc:
-        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except FileNotFoundError:
+        blob_bytes = obj_store.get_bytes(f"jobs/{job_id}/{job_id}.zip")
+        if blob_bytes is None:
+            raise HTTPException(status_code=404, detail=f"Workspace for job {job_id} not found")
+        return Response(
+            content=blob_bytes,
+            media_type="application/zip",
+            headers={"Content-Disposition": f'attachment; filename="{job_id}-mlops-repo.zip"'},
+        )
 
     return FileResponse(
         path=zip_path,

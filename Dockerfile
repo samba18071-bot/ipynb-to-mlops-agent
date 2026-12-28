@@ -4,8 +4,9 @@ WORKDIR /build
 ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1
 
-COPY requirements.txt .
-RUN pip install --no-cache-dir --prefix=/install -r requirements.txt
+ARG REQUIREMENTS_FILE=requirements.txt
+COPY requirements.txt requirements-prod.txt ./
+RUN pip install --no-cache-dir --prefix=/install -r ${REQUIREMENTS_FILE}
 
 
 FROM python:3.11-slim AS runtime

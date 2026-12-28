@@ -19,6 +19,17 @@ class Settings(BaseSettings):
 
     workspaces_dir: Path = Path("workspaces")
     jobs_db_path: Path = Path("workspaces/jobs.db")
+    database_url: str | None = None
+    redis_url: str | None = None
+    redis_queue_name: str = "mlops:jobs"
+
+    storage_backend: str = "local"  # "local" | "azure" | "s3"
+    azure_storage_connection_string: SecretStr | None = None
+    azure_storage_container: str = "mlops-artifacts"
+    s3_bucket: str | None = None
+    s3_region: str = "us-east-1"
+    s3_endpoint_url: str | None = None
+
     max_repair_retries: int = 3
     max_upload_bytes: int = 25 * 1024 * 1024
     max_worker_threads: int = 2

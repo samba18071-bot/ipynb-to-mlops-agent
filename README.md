@@ -29,6 +29,17 @@ pip install -r requirements.txt
 uvicorn app.main:app --reload --port 8000
 ```
 
+## Production Persistence, Object Storage & Durable Workers
+
+- **Database (`DATABASE_URL`):** Supports **SQLite** by default locally and **PostgreSQL** (`postgresql://...`) via `requirements-prod.txt` (`psycopg[binary]`).
+- **Object Storage (`STORAGE_BACKEND`):** Supports `local`, **`azure`** (`AZURE_STORAGE_CONNECTION_STRING`, `AZURE_STORAGE_CONTAINER`), and **`s3`** (`S3_BUCKET`, `S3_REGION`, optional `S3_ENDPOINT_URL` for MinIO/R2). When running Azure Blob without Postgres, `jobs.db` snapshots are automatically restored on cold start and synced after mutations.
+- **Distributed Queue (`REDIS_URL`):** Enqueues uploads to Redis and processes them via `python -m src.worker` (scales horizontally across worker replicas).
+- **Full production stack locally:**
+  ```bash
+  docker compose --profile full up --build
+  ```
+- **Post-deploy health gates:** Generated and control-plane `ci-cd.yml` workflows automatically run `curl -sf --retry 8 https://<fqdn>/health` (and `/ready`) after `az containerapp update`.
+
 ## Enterprise / Cloud Multi-User Mode
 
 When hosted publicly (e.g., Azure Container Apps):

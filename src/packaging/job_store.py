@@ -1,3 +1,4 @@
+import importlib
 import json
 import sqlite3
 import threading
@@ -14,22 +15,61 @@ def _utc_now() -> str:
 
 
 class JobStore:
-    """Thread-safe SQLite store tracking pipeline job lifecycle and live stage logs."""
+    """Thread-safe dual-backend job & API-key store (SQLite locally, PostgreSQL via DATABASE_URL)."""
 
-    def __init__(self, db_path: Path) -> None:
+    def __init__(self, db_path: Path, database_url: str | None = None) -> None:
         self._db_path = db_path
-        self._db_path.parent.mkdir(parents=True, exist_ok=True)
+        clean_url = (database_url or "").strip()
+        self._is_postgres = clean_url.startswith(("postgresql://", "postgres://"))
+        self._database_url = clean_url if self._is_postgres else None
+        self._ph = "%s" if self._is_postgres else "?"
+        self._psycopg: Any = None
+        self._dict_row: Any = None
+        if self._is_postgres:
+            self._psycopg = importlib.import_module("psycopg")
+            rows_mod = importlib.import_module("psycopg.rows")
+            self._dict_row = rows_mod.dict_row
+        else:
+            self._db_path.parent.mkdir(parents=True, exist_ok=True)
         self._lock = threading.Lock()
         self._init_schema()
 
-    def _connect(self) -> sqlite3.Connection:
+    @property
+    def backend_name(self) -> str:
+        return "postgres" if self._is_postgres else "sqlite"
+
+    def _connect(self) -> Any:
+        if self._is_postgres:
+            return self._psycopg.connect(self._database_url, row_factory=self._dict_row)
         conn = sqlite3.connect(str(self._db_path), timeout=30.0)
         conn.row_factory = sqlite3.Row
         return conn
 
+    def _exec(self, conn: Any, sql: str, params: tuple[Any, ...] = ()) -> Any:
+        if self._is_postgres:
+            with conn.cursor() as cur:
+                cur.execute(sql, params)
+                return cur
+        return conn.execute(sql, params)
+
+    def _fetchone(self, conn: Any, sql: str, params: tuple[Any, ...] = ()) -> Any:
+        if self._is_postgres:
+            with conn.cursor() as cur:
+                cur.execute(sql, params)
+                return cur.fetchone()
+        return conn.execute(sql, params).fetchone()
+
+    def _fetchall(self, conn: Any, sql: str, params: tuple[Any, ...] = ()) -> list[Any]:
+        if self._is_postgres:
+            with conn.cursor() as cur:
+                cur.execute(sql, params)
+                return list(cur.fetchall())
+        return list(conn.execute(sql, params).fetchall())
+
     def _init_schema(self) -> None:
         with self._lock, self._connect() as conn:
-            conn.execute(
+            self._exec(
+                conn,
                 """
                 CREATE TABLE IF NOT EXISTS jobs (
                     job_id TEXT PRIMARY KEY,
@@ -53,9 +93,10 @@ class JobStore:
                     created_at TEXT NOT NULL,
                     updated_at TEXT NOT NULL
                 )
-                """
+                """,
             )
-            conn.execute(
+            self._exec(
+                conn,
                 """
                 CREATE TABLE IF NOT EXISTS api_keys (
                     key_hash TEXT PRIMARY KEY,
@@ -64,31 +105,32 @@ class JobStore:
                     is_admin INTEGER NOT NULL DEFAULT 0,
                     created_at TEXT NOT NULL
                 )
-                """
+                """,
             )
-            existing_cols = {
-                row["name"] for row in conn.execute("PRAGMA table_info(jobs)").fetchall()
-            }
-            migrations = [
-                ("pr_url", "TEXT"),
-                ("pr_number", "INTEGER"),
-                ("branch_name", "TEXT"),
-                ("head_sha", "TEXT"),
-                ("ci_status", "TEXT"),
-                ("ci_summary_json", "TEXT NOT NULL DEFAULT '[]'"),
-                ("ci_run_url", "TEXT"),
-                ("ci_gate_active", "INTEGER NOT NULL DEFAULT 0"),
-                ("owner_id", "TEXT NOT NULL DEFAULT 'local'"),
-            ]
-            for col_name, col_type in migrations:
-                if col_name not in existing_cols:
-                    conn.execute(f"ALTER TABLE jobs ADD COLUMN {col_name} {col_type}")
+            if not self._is_postgres:
+                existing_cols = {
+                    row["name"] for row in self._fetchall(conn, "PRAGMA table_info(jobs)")
+                }
+                migrations = [
+                    ("pr_url", "TEXT"),
+                    ("pr_number", "INTEGER"),
+                    ("branch_name", "TEXT"),
+                    ("head_sha", "TEXT"),
+                    ("ci_status", "TEXT"),
+                    ("ci_summary_json", "TEXT NOT NULL DEFAULT '[]'"),
+                    ("ci_run_url", "TEXT"),
+                    ("ci_gate_active", "INTEGER NOT NULL DEFAULT 0"),
+                    ("owner_id", "TEXT NOT NULL DEFAULT 'local'"),
+                ]
+                for col_name, col_type in migrations:
+                    if col_name not in existing_cols:
+                        self._exec(conn, f"ALTER TABLE jobs ADD COLUMN {col_name} {col_type}")
             conn.commit()
 
     def ping(self) -> bool:
         try:
             with self._lock, self._connect() as conn:
-                conn.execute("SELECT 1").fetchone()
+                self._fetchone(conn, "SELECT 1")
             return True
         except Exception:
             return False
@@ -101,22 +143,24 @@ class JobStore:
         is_admin: bool = False,
     ) -> None:
         now = _utc_now()
+        p = self._ph
         with self._lock, self._connect() as conn:
-            conn.execute(
-                """
-                INSERT INTO api_keys (key_hash, tenant_id, display_name, is_admin, created_at)
-                VALUES (?, ?, ?, ?, ?)
-                """,
+            self._exec(
+                conn,
+                f"INSERT INTO api_keys (key_hash, tenant_id, display_name, is_admin, created_at) "
+                f"VALUES ({p}, {p}, {p}, {p}, {p})",
                 (key_hash, tenant_id, display_name, 1 if is_admin else 0, now),
             )
             conn.commit()
 
     def lookup_api_key(self, key_hash: str) -> dict[str, Any] | None:
+        p = self._ph
         with self._lock, self._connect() as conn:
-            row = conn.execute(
-                "SELECT key_hash, tenant_id, display_name, is_admin, created_at FROM api_keys WHERE key_hash = ?",
+            row = self._fetchone(
+                conn,
+                f"SELECT key_hash, tenant_id, display_name, is_admin, created_at FROM api_keys WHERE key_hash = {p}",
                 (key_hash,),
-            ).fetchone()
+            )
         return dict(row) if row else None
 
     def create_job(
@@ -128,15 +172,13 @@ class JobStore:
     ) -> None:
         validate_job_id(job_id)
         now = _utc_now()
+        p = self._ph
         with self._lock, self._connect() as conn:
-            conn.execute(
-                """
-                INSERT INTO jobs (
-                    job_id, notebook_name, status, current_stage,
-                    stage_logs_json, warnings_json, generated_files_json,
-                    owner_id, created_at, updated_at
-                ) VALUES (?, ?, ?, ?, '[]', '[]', '[]', ?, ?, ?)
-                """,
+            self._exec(
+                conn,
+                f"INSERT INTO jobs (job_id, notebook_name, status, current_stage, "
+                f"stage_logs_json, warnings_json, generated_files_json, owner_id, created_at, updated_at) "
+                f"VALUES ({p}, {p}, {p}, {p}, '[]', '[]', '[]', {p}, {p}, {p})",
                 (job_id, notebook_name, status, status, owner_id, now, now),
             )
             conn.commit()
@@ -151,31 +193,20 @@ class JobStore:
     ) -> None:
         validate_job_id(job_id)
         now = _utc_now()
+        p = self._ph
         with self._lock, self._connect() as conn:
             if warnings is not None:
-                conn.execute(
-                    """
-                    UPDATE jobs
-                    SET status = ?, current_stage = ?, stage_logs_json = ?,
-                        warnings_json = ?, updated_at = ?
-                    WHERE job_id = ?
-                    """,
-                    (
-                        status,
-                        stage,
-                        json.dumps(stage_logs),
-                        json.dumps(warnings),
-                        now,
-                        job_id,
-                    ),
+                self._exec(
+                    conn,
+                    f"UPDATE jobs SET status = {p}, current_stage = {p}, stage_logs_json = {p}, "
+                    f"warnings_json = {p}, updated_at = {p} WHERE job_id = {p}",
+                    (status, stage, json.dumps(stage_logs), json.dumps(warnings), now, job_id),
                 )
             else:
-                conn.execute(
-                    """
-                    UPDATE jobs
-                    SET status = ?, current_stage = ?, stage_logs_json = ?, updated_at = ?
-                    WHERE job_id = ?
-                    """,
+                self._exec(
+                    conn,
+                    f"UPDATE jobs SET status = {p}, current_stage = {p}, stage_logs_json = {p}, "
+                    f"updated_at = {p} WHERE job_id = {p}",
                     (status, stage, json.dumps(stage_logs), now, job_id),
                 )
             conn.commit()
@@ -190,15 +221,13 @@ class JobStore:
     ) -> None:
         validate_job_id(job_id)
         now = _utc_now()
+        p = self._ph
         with self._lock, self._connect() as conn:
-            conn.execute(
-                """
-                UPDATE jobs
-                SET status = ?, current_stage = 'done', stage_logs_json = ?,
-                    warnings_json = ?, generated_files_json = ?,
-                    diff_report_json = ?, error = NULL, updated_at = ?
-                WHERE job_id = ?
-                """,
+            self._exec(
+                conn,
+                f"UPDATE jobs SET status = {p}, current_stage = 'done', stage_logs_json = {p}, "
+                f"warnings_json = {p}, generated_files_json = {p}, diff_report_json = {p}, "
+                f"error = NULL, updated_at = {p} WHERE job_id = {p}",
                 (
                     status,
                     json.dumps(stage_logs),
@@ -214,25 +243,20 @@ class JobStore:
     def fail_job(self, job_id: str, error: str, stage_logs: list[str] | None = None) -> None:
         validate_job_id(job_id)
         now = _utc_now()
+        p = self._ph
         with self._lock, self._connect() as conn:
             if stage_logs is not None:
-                conn.execute(
-                    """
-                    UPDATE jobs
-                    SET status = 'failed', current_stage = 'failed',
-                        stage_logs_json = ?, error = ?, updated_at = ?
-                    WHERE job_id = ?
-                    """,
+                self._exec(
+                    conn,
+                    f"UPDATE jobs SET status = 'failed', current_stage = 'failed', "
+                    f"stage_logs_json = {p}, error = {p}, updated_at = {p} WHERE job_id = {p}",
                     (json.dumps(stage_logs), error[:500], now, job_id),
                 )
             else:
-                conn.execute(
-                    """
-                    UPDATE jobs
-                    SET status = 'failed', current_stage = 'failed',
-                        error = ?, updated_at = ?
-                    WHERE job_id = ?
-                    """,
+                self._exec(
+                    conn,
+                    f"UPDATE jobs SET status = 'failed', current_stage = 'failed', "
+                    f"error = {p}, updated_at = {p} WHERE job_id = {p}",
                     (error[:500], now, job_id),
                 )
             conn.commit()
@@ -245,19 +269,24 @@ class JobStore:
         stage_logs: list[str],
         generated_files: list[str],
         diff_report: DiffReport,
+        owner_id: str = "local",
     ) -> None:
-        """Insert a legacy disk-only job into SQLite if it does not yet exist."""
         validate_job_id(job_id)
         now = _utc_now()
+        p = self._ph
+        conflict_sql = (
+            f"INSERT INTO jobs (job_id, notebook_name, status, current_stage, stage_logs_json, "
+            f"warnings_json, generated_files_json, diff_report_json, owner_id, created_at, updated_at) "
+            f"VALUES ({p}, {p}, {p}, 'done', {p}, {p}, {p}, {p}, {p}, {p}, {p}) ON CONFLICT (job_id) DO NOTHING"
+            if self._is_postgres
+            else f"INSERT OR IGNORE INTO jobs (job_id, notebook_name, status, current_stage, stage_logs_json, "
+            f"warnings_json, generated_files_json, diff_report_json, owner_id, created_at, updated_at) "
+            f"VALUES ({p}, {p}, {p}, 'done', {p}, {p}, {p}, {p}, {p}, {p}, {p})"
+        )
         with self._lock, self._connect() as conn:
-            conn.execute(
-                """
-                INSERT OR IGNORE INTO jobs (
-                    job_id, notebook_name, status, current_stage,
-                    stage_logs_json, warnings_json, generated_files_json,
-                    diff_report_json, created_at, updated_at
-                ) VALUES (?, ?, ?, 'done', ?, ?, ?, ?, ?, ?)
-                """,
+            self._exec(
+                conn,
+                conflict_sql,
                 (
                     job_id,
                     notebook_name,
@@ -266,6 +295,7 @@ class JobStore:
                     json.dumps(diff_report.warnings),
                     json.dumps(generated_files),
                     diff_report.model_dump_json(),
+                    owner_id,
                     now,
                     now,
                 ),
@@ -289,30 +319,22 @@ class JobStore:
     ) -> None:
         validate_job_id(job_id)
         now = _utc_now()
+        p = self._ph
         with self._lock, self._connect() as conn:
-            row = conn.execute("SELECT * FROM jobs WHERE job_id = ?", (job_id,)).fetchone()
+            row = self._fetchone(conn, f"SELECT * FROM jobs WHERE job_id = {p}", (job_id,))
             if row is None:
                 return
             logs = json.loads(row["stage_logs_json"])
             if append_log and (not logs or logs[-1] != append_log):
                 logs.append(append_log)
-            conn.execute(
-                """
-                UPDATE jobs
-                SET status = ?,
-                    current_stage = ?,
-                    stage_logs_json = ?,
-                    pr_url = COALESCE(?, pr_url),
-                    pr_number = COALESCE(?, pr_number),
-                    branch_name = COALESCE(?, branch_name),
-                    head_sha = COALESCE(?, head_sha),
-                    ci_status = ?,
-                    ci_summary_json = COALESCE(?, ci_summary_json),
-                    ci_run_url = COALESCE(?, ci_run_url),
-                    ci_gate_active = COALESCE(?, ci_gate_active),
-                    updated_at = ?
-                WHERE job_id = ?
-                """,
+            self._exec(
+                conn,
+                f"UPDATE jobs SET status = {p}, current_stage = {p}, stage_logs_json = {p}, "
+                f"pr_url = COALESCE({p}, pr_url), pr_number = COALESCE({p}, pr_number), "
+                f"branch_name = COALESCE({p}, branch_name), head_sha = COALESCE({p}, head_sha), "
+                f"ci_status = {p}, ci_summary_json = COALESCE({p}, ci_summary_json), "
+                f"ci_run_url = COALESCE({p}, ci_run_url), ci_gate_active = COALESCE({p}, ci_gate_active), "
+                f"updated_at = {p} WHERE job_id = {p}",
                 (
                     status,
                     current_stage,
@@ -331,7 +353,8 @@ class JobStore:
             )
             conn.commit()
 
-    def _row_to_dict(self, row: sqlite3.Row) -> dict[str, Any]:
+    def _row_to_dict(self, row: Any) -> dict[str, Any]:
+        keys = row.keys()
         diff_raw = row["diff_report_json"]
         diff_report = DiffReport.model_validate_json(diff_raw) if diff_raw else None
         return {
@@ -352,30 +375,32 @@ class JobStore:
             "ci_summary": json.loads(row["ci_summary_json"] or "[]"),
             "ci_run_url": row["ci_run_url"],
             "ci_gate_active": bool(row["ci_gate_active"]),
-            "owner_id": row["owner_id"] if "owner_id" in row.keys() else "local",
+            "owner_id": row["owner_id"] if "owner_id" in keys else "local",
             "created_at": row["created_at"],
             "updated_at": row["updated_at"],
         }
 
     def get_job(self, job_id: str) -> dict[str, Any] | None:
         validate_job_id(job_id)
+        p = self._ph
         with self._lock, self._connect() as conn:
-            row = conn.execute(
-                "SELECT * FROM jobs WHERE job_id = ?", (job_id,)
-            ).fetchone()
+            row = self._fetchone(conn, f"SELECT * FROM jobs WHERE job_id = {p}", (job_id,))
         return self._row_to_dict(row) if row else None
 
     def list_jobs(self, limit: int = 50, owner_id: str | None = None) -> list[dict[str, Any]]:
         safe_limit = max(1, min(limit, 200))
+        p = self._ph
         with self._lock, self._connect() as conn:
             if owner_id is not None:
-                rows = conn.execute(
-                    "SELECT * FROM jobs WHERE owner_id = ? ORDER BY updated_at DESC LIMIT ?",
+                rows = self._fetchall(
+                    conn,
+                    f"SELECT * FROM jobs WHERE owner_id = {p} ORDER BY updated_at DESC LIMIT {p}",
                     (owner_id, safe_limit),
-                ).fetchall()
+                )
             else:
-                rows = conn.execute(
-                    "SELECT * FROM jobs ORDER BY updated_at DESC LIMIT ?",
+                rows = self._fetchall(
+                    conn,
+                    f"SELECT * FROM jobs ORDER BY updated_at DESC LIMIT {p}",
                     (safe_limit,),
-                ).fetchall()
+                )
         return [self._row_to_dict(r) for r in rows]

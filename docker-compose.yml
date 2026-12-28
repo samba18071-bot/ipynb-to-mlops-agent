@@ -20,3 +20,57 @@ services:
       timeout: 5s
       retries: 3
       start_period: 10s
+
+  # Full production-parity stack: docker compose --profile full up --build
+  postgres:
+    profiles: ["full"]
+    image: postgres:16-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: mlops
+      POSTGRES_USER: mlops
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-changeme_local_only}
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U mlops -d mlops"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  redis:
+    profiles: ["full"]
+    image: redis:7-alpine
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 10s
+      timeout: 3s
+      retries: 5
+
+  mlops-worker:
+    profiles: ["full"]
+    build:
+      context: .
+      dockerfile: Dockerfile
+      args:
+        REQUIREMENTS_FILE: requirements-prod.txt
+    command: ["python", "-m", "src.worker"]
+    restart: unless-stopped
+    env_file:
+      - .env
+    environment:
+      DATABASE_URL: postgresql://mlops:${POSTGRES_PASSWORD:-changeme_local_only}@postgres:5432/mlops
+      REDIS_URL: redis://redis:6379/0
+      STORAGE_BACKEND: local
+      WORKSPACES_DIR: /app/workspaces
+    volumes:
+      - ./workspaces:/app/workspaces
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+
+volumes:
+  pgdata:

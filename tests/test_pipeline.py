@@ -875,6 +875,7 @@ def test_multi_cloud_cicd_targets_ghcr_azure_aws(tmp_path: Path) -> None:
     assert jobs["build-and-push-aws"]["permissions"]["id-token"] == "write"
     assert jobs["deploy-aws"]["environment"] == "production"
     assert "aws-actions/configure-aws-credentials@v4" in cicd_text
+    assert "Verify live /health endpoint" in cicd_text
     assert "AWS_SECRET_ACCESS_KEY" not in cicd_text
     assert "AZURE_CREDENTIALS" not in cicd_text
 
@@ -1152,11 +1153,179 @@ def test_observability_ready_metrics_and_request_id(tmp_path: Path) -> None:
             r = client.get("/ready")
             assert r.status_code == 200
             assert r.json()["status"] == "ready"
+            assert r.json()["db_backend"] == "sqlite"
+            assert r.json()["storage_backend"] == "local"
+            assert r.json()["queue_backend"] == "thread"
             assert "X-Request-ID" in r.headers
 
             m = client.get("/metrics")
             assert m.status_code == 200
             assert "mlops_http_requests_total" in m.text
             assert "mlops_http_request_duration_seconds_count" in m.text
+    finally:
+        app.dependency_overrides.clear()
+
+
+def test_object_store_local_azure_s3_and_traversal(tmp_path: Path) -> None:
+    from src.packaging.object_store import (
+        AzureBlobObjectStore,
+        LocalObjectStore,
+        S3ObjectStore,
+        build_object_store,
+    )
+
+    local = LocalObjectStore(tmp_path / "objs")
+    assert local.backend_name == "local"
+    local.put_bytes("jobs/j1/out.zip", b"PKTEST", content_type="application/zip")
+    assert local.exists("jobs/j1/out.zip") is True
+    assert local.get_bytes("jobs/j1/out.zip") == b"PKTEST"
+    local.delete("jobs/j1/out.zip")
+    assert local.exists("jobs/j1/out.zip") is False
+    with pytest.raises(ValueError, match="Unsafe object storage key"):
+        local.put_bytes("../escape.bin", b"bad")
+
+    # Fallback when backend credentials missing
+    fb = build_object_store("azure", tmp_path, azure_connection_string=None)
+    assert fb.backend_name == "local"
+
+    # Mocked AzureBlobObjectStore
+    fake_blob_client = MagicMock()
+    fake_blob_client.download_blob.return_value.readall.return_value = b"AZDATA"
+    fake_blob_client.exists.return_value = True
+    fake_container = MagicMock()
+    fake_container.exists.return_value = True
+    fake_container.get_blob_client.return_value = fake_blob_client
+    fake_service = MagicMock()
+    fake_service.get_container_client.return_value = fake_container
+    fake_blob_mod = MagicMock()
+    fake_blob_mod.BlobServiceClient.from_connection_string.return_value = fake_service
+    with patch("src.packaging.object_store.importlib.import_module", return_value=fake_blob_mod):
+        az = AzureBlobObjectStore("DefaultEndpointsProtocol=https;AccountName=test;AccountKey=abc", "c")
+        az.put_bytes("a/b.zip", b"AZDATA")
+        assert az.backend_name == "azure"
+        assert az.get_bytes("a/b.zip") == b"AZDATA"
+        assert az.exists("a/b.zip") is True
+        az.delete("a/b.zip")
+
+    # Mocked S3ObjectStore
+    fake_s3 = MagicMock()
+    fake_s3.get_object.return_value = {"Body": io.BytesIO(b"S3DATA")}
+    fake_boto3 = MagicMock()
+    fake_boto3.client.return_value = fake_s3
+    with patch("src.packaging.object_store.importlib.import_module", return_value=fake_boto3):
+        s3 = S3ObjectStore("my-bucket", region="us-east-1")
+        s3.put_bytes("k/v.bin", b"S3DATA")
+        assert s3.backend_name == "s3"
+        assert s3.get_bytes("k/v.bin") == b"S3DATA"
+        assert s3.exists("k/v.bin") is True
+        s3.delete("k/v.bin")
+
+
+def test_job_store_postgres_mode_mocked(tmp_path: Path) -> None:
+    from src.packaging.job_store import JobStore
+
+    executed: list[tuple[str, tuple]] = []
+    fake_cur = MagicMock()
+    fake_cur.__enter__.return_value = fake_cur
+    fake_cur.execute.side_effect = lambda sql, params=(): executed.append((sql, params))
+    fake_cur.fetchone.return_value = {"?column?": 1}
+    fake_conn = MagicMock()
+    fake_conn.__enter__.return_value = fake_conn
+    fake_conn.cursor.return_value = fake_cur
+    fake_psycopg = MagicMock()
+    fake_psycopg.connect.return_value = fake_conn
+    fake_rows = MagicMock()
+    fake_rows.dict_row = object()
+
+    def _fake_import(name: str):
+        return fake_psycopg if name == "psycopg" else fake_rows
+
+    with patch("src.packaging.job_store.importlib.import_module", side_effect=_fake_import):
+        store = JobStore(tmp_path / "ignored.db", database_url="postgresql://u:p@host:5432/db")
+        assert store.backend_name == "postgres"
+        assert store.ping() is True
+        store.create_job("pgjob1", "nb.ipynb", owner_id="u_1")
+        assert any("CREATE TABLE IF NOT EXISTS api_keys" in sql for sql, _ in executed)
+        assert any("VALUES (%s, %s, %s, %s" in sql for sql, _ in executed)
+
+
+def test_redis_queue_and_worker_execution(tmp_path: Path) -> None:
+    from src.packaging.job_store import JobStore
+    from src.packaging.object_store import LocalObjectStore
+    from src.queue import RedisJobQueue
+    from src.worker import process_queued_job
+
+    class _FakeRedis:
+        def __init__(self) -> None:
+            self.items: list[tuple[str, str]] = []
+
+        def rpush(self, key: str, value: str) -> None:
+            self.items.append((key, value))
+
+        def blpop(self, key: str, timeout: int = 0):
+            return self.items.pop(0) if self.items else None
+
+        def ping(self) -> bool:
+            return True
+
+    q = RedisJobQueue("redis://fake:6379/0", client=_FakeRedis())
+    assert q.backend_name == "redis"
+    assert q.ping() is True
+
+    store = JobStore(tmp_path / "jobs.db")
+    obj = LocalObjectStore(tmp_path / "objects")
+    nb_bytes = SAMPLE_NB_PATH.read_bytes()
+    obj.put_bytes("inputs/wjob1/sample_notebook.ipynb", nb_bytes)
+    store.create_job("wjob1", "sample_notebook.ipynb", status="queued", owner_id="u_1")
+
+    q.enqueue(
+        {
+            "job_id": "wjob1",
+            "notebook_name": "sample_notebook.ipynb",
+            "input_object_key": "inputs/wjob1/sample_notebook.ipynb",
+            "app_name": "worker-svc",
+            "deploy_targets": ["ghcr", "azure"],
+        }
+    )
+    payload = q.dequeue(timeout_seconds=1)
+    assert payload is not None
+
+    process_queued_job(payload, store, obj, MockLLMClient(), tmp_path / "workspaces")
+    rec = store.get_job("wjob1")
+    assert rec is not None
+    assert rec["status"] == "completed"
+    assert obj.exists("jobs/wjob1/wjob1.zip") is True
+    assert obj.exists("inputs/wjob1/sample_notebook.ipynb") is False
+
+
+def test_download_falls_back_to_object_store(tmp_path: Path) -> None:
+    import shutil
+    from app.main import get_object_store
+    from src.packaging.object_store import LocalObjectStore
+
+    test_settings = Settings(
+        workspaces_dir=tmp_path / "workspaces",
+        jobs_db_path=tmp_path / "workspaces" / "jobs.db",
+    )
+    obj = LocalObjectStore(tmp_path / "durable_store")
+    app.dependency_overrides[get_settings] = lambda: test_settings
+    app.dependency_overrides[get_llm_dependency] = lambda: MockLLMClient()
+    app.dependency_overrides[get_object_store] = lambda: obj
+    try:
+        with TestClient(app) as client:
+            with SAMPLE_NB_PATH.open("rb") as f:
+                job_id = client.post(
+                    "/api/v1/pipeline/upload?sync=true",
+                    files={"file": ("sample_notebook.ipynb", f, "application/x-ipynb+json")},
+                ).json()["job_id"]
+            # Simulate scale-to-zero container wiping local workspace dir
+            local_ws = test_settings.workspaces_dir / job_id
+            zip_bytes = (local_ws / f"{job_id}.zip").read_bytes()
+            obj.put_bytes(f"jobs/{job_id}/{job_id}.zip", zip_bytes, content_type="application/zip")
+            shutil.rmtree(local_ws)
+
+            dl = client.get(f"/api/v1/pipeline/jobs/{job_id}/download")
+            assert dl.status_code == 200
+            assert dl.content == zip_bytes
     finally:
         app.dependency_overrides.clear()
