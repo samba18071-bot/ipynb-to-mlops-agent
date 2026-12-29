@@ -282,3 +282,79 @@ def test_run_pipeline_job_advances_stage_before_llm_completes(tmp_path) -> None:
     assert final_rec is not None
     assert any("llm: test retry status" in line for line in final_rec["stage_logs"])
 
+
+def test_llm_client_fails_fast_on_terminal_429_and_reports_reason() -> None:
+    import httpx
+    import pytest
+    from unittest.mock import MagicMock
+    from src.agent.llm_client import OpenAICompatibleLLMClient
+
+    client = OpenAICompatibleLLMClient(
+        api_key="gsk_test",
+        model="openai/gpt-oss-120b",
+        base_url="https://api.groq.com/openai/v1",
+        ollama_fallback_enabled=False,
+    )
+    req = httpx.Request("POST", "https://api.groq.com/openai/v1/chat/completions")
+    resp_tpd = httpx.Response(
+        429,
+        headers={"retry-after": "900"},
+        json={
+            "error": {
+                "message": "Rate limit reached for model openai/gpt-oss-120b on tokens per minute (TPM): Limit 8000, Requested 11240."
+            }
+        },
+        request=req,
+    )
+    mock_http = MagicMock()
+    mock_http.__enter__.return_value = mock_http
+    mock_http.post.return_value = resp_tpd
+
+    with (
+        patch("src.agent.llm_client.httpx.Client", return_value=mock_http),
+        patch("src.agent.llm_client.time.sleep") as mock_sleep,
+    ):
+        with pytest.raises(RuntimeError, match="Limit 8000, Requested 11240"):
+            client.generate_json("sys", "usr")
+
+    mock_sleep.assert_not_called()
+    assert mock_http.post.call_count == 1
+
+
+def test_llm_client_cancels_retry_when_job_deleted() -> None:
+    import httpx
+    import pytest
+    from unittest.mock import MagicMock
+    from src.agent.llm_client import OpenAICompatibleLLMClient
+
+    cancelled = {"flag": False}
+
+    def cancel_fn() -> bool:
+        return cancelled["flag"]
+
+    client = OpenAICompatibleLLMClient(
+        api_key="gsk_test",
+        model="openai/gpt-oss-120b",
+        base_url="https://api.groq.com/openai/v1",
+        ollama_fallback_enabled=False,
+    ).with_status_callback(lambda _m: None, cancel_check=cancel_fn)
+
+    req = httpx.Request("POST", "https://api.groq.com/openai/v1/chat/completions")
+    resp_429 = httpx.Response(429, headers={"retry-after": "60"}, request=req)
+    mock_http = MagicMock()
+    mock_http.__enter__.return_value = mock_http
+    mock_http.post.return_value = resp_429
+
+    def flip_cancel(_secs: float) -> None:
+        cancelled["flag"] = True
+
+    with (
+        patch("src.agent.llm_client.httpx.Client", return_value=mock_http),
+        patch("src.agent.llm_client.time.sleep", side_effect=flip_cancel),
+    ):
+        with pytest.raises(RuntimeError, match="cancelled or deleted"):
+            client.generate_json("sys", "usr")
+
+    assert mock_http.post.call_count == 1
+
+

@@ -29,6 +29,55 @@ def _parse_duration_seconds(raw: str) -> float | None:
     return total
 
 
+_SECRET_MASK_RE = re.compile(r"(?:gsk_|sk-|ghp_|github_pat_)[A-Za-z0-9_-]{8,}")
+_LIMIT_REQ_RE = re.compile(r"limit\s+(\d+)\s*,\s*requested\s+(\d+)", re.IGNORECASE)
+
+
+def _extract_rate_limit_info(response: httpx.Response) -> tuple[str, bool]:
+    """Return (sanitized_short_reason, is_terminal_quota_or_size_limit) from an HTTP 429/4xx response."""
+    raw = ""
+    try:
+        body = response.json()
+        if isinstance(body, dict):
+            err = body.get("error")
+            if isinstance(err, dict):
+                raw = str(err.get("message") or "")
+            elif err:
+                raw = str(err)
+    except ValueError:
+        raw = response.text or ""
+    msg = " ".join(raw.split())
+    msg = _SECRET_MASK_RE.sub("[redacted]", msg)
+    if len(msg) > 220:
+        msg = msg[:217] + "..."
+
+    lower = msg.lower()
+    is_terminal = any(
+        token in lower
+        for token in (
+            "tokens per day",
+            "(tpd)",
+            "requests per day",
+            "(rpd)",
+            "insufficient_quota",
+            "billing",
+            "request too large",
+            "exceeds the model",
+            "context length",
+        )
+    )
+    m = _LIMIT_REQ_RE.search(msg)
+    if m and int(m.group(2)) > int(m.group(1)):
+        is_terminal = True
+    reset_hdr = _parse_duration_seconds(
+        response.headers.get("retry-after", "")
+        or response.headers.get("x-ratelimit-reset-tokens", "")
+    )
+    if reset_hdr is not None and reset_hdr > 180.0:
+        is_terminal = True
+    return msg, is_terminal
+
+
 def _retry_wait_seconds(headers: dict[str, str], attempt: int, status_code: int) -> float:
     """Compute a rate-limit backoff from provider headers, capped to keep requests bounded."""
     if status_code == 429:
@@ -102,6 +151,7 @@ class OpenAICompatibleLLMClient:
         timeout: float = 120.0,
         metrics_callback: Callable[..., None] | None = None,
         status_callback: Callable[[str], None] | None = None,
+        cancel_check: Callable[[], bool] | None = None,
         ollama_fallback_enabled: bool = False,
         ollama_base_url: str = "http://localhost:11434/v1",
         ollama_model: str = "qwen2.5:3b",
@@ -119,15 +169,18 @@ class OpenAICompatibleLLMClient:
         self._timeout = timeout
         self._metrics_callback = metrics_callback
         self._status_callback = status_callback
+        self._cancel_check = cancel_check
         self._ollama_fallback_enabled = ollama_fallback_enabled
         self._ollama_base_url = ollama_base_url.rstrip("/")
         self._ollama_model = ollama_model
         self._ollama_timeout = ollama_timeout
 
     def with_status_callback(
-        self, callback: Callable[[str], None]
+        self,
+        callback: Callable[[str], None],
+        cancel_check: Callable[[], bool] | None = None,
     ) -> "OpenAICompatibleLLMClient":
-        """Return a per-job clone carrying a progress/retry callback without mutating shared state."""
+        """Return a per-job clone carrying progress/retry and cancellation callbacks."""
         return OpenAICompatibleLLMClient(
             api_key=self._api_key,
             model=self._model,
@@ -136,11 +189,34 @@ class OpenAICompatibleLLMClient:
             timeout=self._timeout,
             metrics_callback=self._metrics_callback,
             status_callback=callback,
+            cancel_check=cancel_check,
             ollama_fallback_enabled=self._ollama_fallback_enabled,
             ollama_base_url=self._ollama_base_url,
             ollama_model=self._ollama_model,
             ollama_timeout=self._ollama_timeout,
         )
+
+    def _is_cancelled(self) -> bool:
+        if self._cancel_check is None:
+            return False
+        try:
+            return bool(self._cancel_check())
+        except Exception:
+            return False
+
+    def _sleep_cancelable(self, wait_s: float) -> bool:
+        """Sleep up to wait_s seconds; return True if cancelled early."""
+        if self._cancel_check is None:
+            time.sleep(wait_s)
+            return False
+        remaining = wait_s
+        while remaining > 0:
+            if self._is_cancelled():
+                return True
+            step = min(1.0, remaining)
+            time.sleep(step)
+            remaining -= step
+        return self._is_cancelled()
 
     def _emit_status(self, message: str) -> None:
         if self._status_callback is None:
@@ -196,6 +272,8 @@ class OpenAICompatibleLLMClient:
         with httpx.Client(timeout=timeout) as client:
             response: httpx.Response | None = None
             for attempt in range(max_attempts):
+                if self._is_cancelled():
+                    raise RuntimeError("Job was cancelled or deleted.")
                 try:
                     response = client.post(
                         f"{base_url}/chat/completions",
@@ -208,16 +286,25 @@ class OpenAICompatibleLLMClient:
                             f"llm: {model} timed out ({type(exc).__name__}), retrying in 3s "
                             f"(attempt {attempt + 2}/{max_attempts})"
                         )
-                        time.sleep(3.0)
+                        if self._sleep_cancelable(3.0):
+                            raise RuntimeError("Job was cancelled or deleted.") from exc
                         continue
                     raise
                 if response.status_code in {429, 500, 502, 503, 504} and attempt < max_attempts - 1:
+                    detail = ""
+                    is_terminal = False
+                    if response.status_code == 429:
+                        detail, is_terminal = _extract_rate_limit_info(response)
+                    if is_terminal:
+                        response.raise_for_status()
                     wait_s = _retry_wait_seconds(dict(response.headers), attempt, response.status_code)
+                    suffix = f" ({detail})" if detail else ""
                     self._emit_status(
-                        f"llm: {model} returned HTTP {response.status_code}, retrying in {wait_s:.0f}s "
+                        f"llm: {model} returned HTTP {response.status_code}{suffix}, retrying in {wait_s:.0f}s "
                         f"(attempt {attempt + 2}/{max_attempts})"
                     )
-                    time.sleep(wait_s)
+                    if self._sleep_cancelable(wait_s):
+                        raise RuntimeError("Job was cancelled or deleted.")
                     continue
                 response.raise_for_status()
                 break
@@ -302,7 +389,16 @@ class OpenAICompatibleLLMClient:
             elif status_code == 413:
                 hint = " Prompt exceeded model payload limit."
             elif status_code == 429:
-                hint = " Rate limit exceeded; retry shortly or start local Ollama."
+                reason, is_terminal = _extract_rate_limit_info(exc.response)
+                if reason:
+                    advice = (
+                        " Switch to a higher-tier key/model or smaller notebook."
+                        if is_terminal
+                        else " Retry shortly or switch model/key."
+                    )
+                    hint = f" Rate limit: {reason}.{advice}"
+                else:
+                    hint = " Rate limit exceeded; retry shortly or start local Ollama."
             raise RuntimeError(f"LLM provider returned HTTP {status_code}.{hint}") from exc
         except httpx.HTTPError as exc:
             can_fallback = (

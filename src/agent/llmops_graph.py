@@ -115,7 +115,7 @@ def build_llmops_graph(llm_client: LLMClient | None = None):
         user_prompt = (
             "Refactor the following NotebookIR into a production LLMOps service "
             "(prompt registry, guardrails, observability, and eval-gated CI/CD).\n\n"
-            f"{ir.model_dump_json(indent=2)}"
+            f"{ir.model_dump_json(exclude_none=True, exclude_defaults=True)}"
         )
         raw_llm = llm_client.generate_json(LLMOPS_SYSTEM_PROMPT + load_learnings_rules(), user_prompt)
         llm_py, rejected = filter_safe_llmops_files(raw_llm)

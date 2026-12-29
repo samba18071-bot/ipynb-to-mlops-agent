@@ -562,7 +562,12 @@ def _run_pipeline_job(
     active_stage = ["ingest"]
     live_logs: list[str] = [f"queued: {pipeline_mode.upper()} worker started"]
 
+    def _is_job_deleted() -> bool:
+        return store.get_job(job_id) is None
+
     def _on_llm_status(msg: str) -> None:
+        if _is_job_deleted():
+            return
         live_logs.append(msg)
         store.update_stage(
             job_id,
@@ -574,7 +579,7 @@ def _run_pipeline_job(
         log_json_event("llm_retry", job_id=job_id, mode=pipeline_mode, stage=active_stage[0], detail=msg)
 
     job_llm = (
-        llm_client.with_status_callback(_on_llm_status)
+        llm_client.with_status_callback(_on_llm_status, cancel_check=_is_job_deleted)
         if isinstance(llm_client, OpenAICompatibleLLMClient)
         else llm_client
     )
@@ -587,6 +592,8 @@ def _run_pipeline_job(
 
     try:
         for update in graph.stream(initial_state, stream_mode="updates"):
+            if _is_job_deleted():
+                return merged_state
             for node_name, delta in update.items():
                 if isinstance(delta, dict):
                     merged_state.update(delta)
@@ -642,6 +649,8 @@ def _run_pipeline_job(
         )
         return merged_state
     except Exception as exc:
+        if _is_job_deleted():
+            return merged_state
         safe_msg = (
             str(exc)
             if isinstance(exc, (NotebookIngestionError, RuntimeError, ValueError))

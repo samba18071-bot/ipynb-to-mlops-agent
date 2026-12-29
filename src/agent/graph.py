@@ -117,7 +117,7 @@ def build_pipeline_graph(llm_client: LLMClient | None = None):
         ir = state["ir"]
         user_prompt = (
             "Refactor the following NotebookIR into the required Python modules.\n\n"
-            f"{ir.model_dump_json(indent=2)}"
+            f"{ir.model_dump_json(exclude_none=True, exclude_defaults=True)}"
         )
         infra_files, inferred_deps = render_template_files(
             ir,
