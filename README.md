@@ -113,3 +113,32 @@ Generated repositories include `.github/workflows/ci-cd.yml` with least-privileg
    - **Secrets:** `AZURE_CLIENT_ID`, `AZURE_TENANT_ID`, `AZURE_SUBSCRIPTION_ID`
    - **Variables:** `AZURE_ACR_NAME`, `AZURE_CONTAINER_APP`, `AZURE_RESOURCE_GROUP`
 3. In GitHub **Settings -> Environments**, create an environment named `production` and optionally add **Required reviewers** to pause before deployment.
+
+## Refactor Verifier (Isolated Docker Equivalence Check)
+
+Build the non-root, network-isolated verifier image once:
+
+```bash
+docker build -t ipynb-mlops-verifier:local -f Dockerfile.verifier .
+```
+
+Run standalone verification against an original `.ipynb`, refactored folder or `.zip`, dataset, and optional config:
+
+```bash
+python -m src.verifier.cli \
+  --notebook original.ipynb \
+  --refactored ./refactored_repo \
+  --dataset dataset.csv \
+  --config verifier_config.yaml \
+  --out-dir ./verifier_out
+```
+
+Exit codes: `0` (`MATCH`), `1` (`MISMATCH`), `2` (`INCONCLUSIVE` — e.g., non-deterministic notebook or unavailable Docker sandbox). Never executes untrusted code on the host.
+
+## Onboarding a Brand-New Repo to Azure OIDC
+
+Azure Entra ID forbids repo wildcards and caps apps at 20 federated credentials. Use the helper script to add credentials (or auto-create a dedicated Entra app when full), enable Actions write permission for GHCR, and sync secrets/vars in one command:
+
+```bash
+./scripts/setup_azure_oidc_repo.sh <owner/repo> <container-app-name> [resource-group] [acr-name]
+```
