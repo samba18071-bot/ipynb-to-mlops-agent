@@ -2428,6 +2428,12 @@ def test_poll_ci_auto_merges_and_chains_to_deployed(tmp_path: Path) -> None:
 
     with (
         patch("app.main.get_branch_ci_status", side_effect=fake_status),
+        patch(
+            "app.main.get_latest_main_deploy_status",
+            side_effect=lambda token, repo, base_branch="main", merge_sha=None: fake_status(
+                token, repo, base_branch, head_sha=merge_sha, event="push"
+            ),
+        ),
         patch("app.main.merge_pull_request", side_effect=fake_merge),
     ):
         _poll_ci_until_done(
@@ -2452,8 +2458,9 @@ def test_poll_ci_auto_merges_and_chains_to_deployed(tmp_path: Path) -> None:
     assert rec["ci_status"] == "passed"
 
 
-def test_refresh_ci_status_does_not_revert_deploying_to_ci_passed(tmp_path: Path) -> None:
+def test_refresh_ci_status_syncs_live_main_deploy_and_never_reverts(tmp_path: Path) -> None:
     from app.main import get_job_store
+    from src.packaging.git_ops import CIStatusResult
     from src.packaging.job_store import JobStore
 
     test_settings = Settings(
@@ -2471,7 +2478,7 @@ def test_refresh_ci_status_does_not_revert_deploying_to_ci_passed(tmp_path: Path
         ci_status="deploying",
         pr_number=3,
         branch_name="mlops/job-dep01",
-        head_sha="prsha123",
+        head_sha="mergesha1",
         target_repo="acme/mlops-svc",
         ci_gate_active=False,
     )
@@ -2480,20 +2487,56 @@ def test_refresh_ci_status_does_not_revert_deploying_to_ci_passed(tmp_path: Path
     app.dependency_overrides[get_job_store] = lambda: store
     try:
         with (
-            patch("app.main.get_branch_ci_status") as mock_ci,
+            patch("app.main.get_branch_ci_status") as mock_pr_ci,
+            patch(
+                "app.main.get_latest_main_deploy_status",
+                return_value=CIStatusResult(
+                    ci_status="pending",
+                    summary=[{"name": "build-and-push", "status": "in_progress", "conclusion": ""}],
+                    run_url="https://github.com/acme/mlops-svc/actions/runs/50",
+                ),
+            ) as mock_main,
             TestClient(app) as client,
         ):
-            for expected_status in ("deploying", "deployed", "deploy_failed"):
-                store.update_ci_state(
-                    job_id="dep01",
-                    status=expected_status,
-                    current_stage="deploy" if expected_status == "deploying" else expected_status,
-                    ci_status="deploying" if expected_status == "deploying" else ("passed" if expected_status == "deployed" else "failed"),
-                )
-                resp = client.get("/api/v1/pipeline/jobs/dep01/ci-status")
-                assert resp.status_code == 200
-                assert resp.json()["status"] == expected_status
-            mock_ci.assert_not_called()
+            r1 = client.get("/api/v1/pipeline/jobs/dep01/ci-status")
+            assert r1.status_code == 200
+            assert r1.json()["status"] == "deploying"
+            mock_pr_ci.assert_not_called()
+            mock_main.assert_called_once()
+
+        # Simulate user re-running failed main deploy directly on GitHub -> succeeds!
+        store.update_ci_state(
+            job_id="dep01", status="deploy_failed", current_stage="deploy_failed", ci_status="failed",
+        )
+        with (
+            patch("app.main.get_branch_ci_status") as mock_pr_ci2,
+            patch(
+                "app.main.get_latest_main_deploy_status",
+                return_value=CIStatusResult(
+                    ci_status="passed",
+                    summary=[{"name": "deploy", "status": "completed", "conclusion": "success"}],
+                    run_url="https://github.com/acme/mlops-svc/actions/runs/50",
+                ),
+            ),
+            TestClient(app) as client,
+        ):
+            r2 = client.get("/api/v1/pipeline/jobs/dep01/ci-status")
+            assert r2.status_code == 200
+            assert r2.json()["status"] == "deployed"
+            assert r2.json()["ci_status"] == "passed"
+            mock_pr_ci2.assert_not_called()
+
+        # Once deployed, stays deployed without re-querying GitHub.
+        with (
+            patch("app.main.get_branch_ci_status") as mock_pr_ci3,
+            patch("app.main.get_latest_main_deploy_status") as mock_main3,
+            TestClient(app) as client,
+        ):
+            r3 = client.get("/api/v1/pipeline/jobs/dep01/ci-status")
+            assert r3.status_code == 200
+            assert r3.json()["status"] == "deployed"
+            mock_pr_ci3.assert_not_called()
+            mock_main3.assert_not_called()
     finally:
         app.dependency_overrides.clear()
 
@@ -2560,7 +2603,7 @@ def test_deploy_debug_fixes_ghcr_opens_pr_for_code_and_explains_oidc(tmp_path: P
         with (
             patch("app.main.fetch_failed_ci_logs", return_value=("publish-ghcr", "error from registry: denied")),
             patch("app.main.enable_actions_workflow_write", return_value=True) as mock_perm,
-            patch("app.main.rerun_failed_workflow_jobs", return_value=(999, "https://github.com/acme/mlops-svc/actions/runs/999")) as mock_rerun,
+            patch("app.main.rerun_failed_workflow_jobs", return_value=(999, "https://github.com/acme/mlops-svc/actions/runs/999", "runsha9")) as mock_rerun,
             patch("app.main._poll_main_deploy_until_done"),
             TestClient(app) as client,
         ):

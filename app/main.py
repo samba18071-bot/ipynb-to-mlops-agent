@@ -84,6 +84,7 @@ from src.packaging.git_ops import (
     enable_actions_workflow_write,
     fetch_failed_ci_logs,
     get_branch_ci_status,
+    get_latest_main_deploy_status,
     merge_pull_request,
     open_fix_branch_pr,
     publish_workspace_to_github,
@@ -833,6 +834,7 @@ def _poll_ci_until_done(
                         status="deploying",
                         current_stage="deploy",
                         ci_status="deploying",
+                        head_sha=merge_sha,
                         ci_summary=res.summary,
                         ci_run_url=res.run_url,
                         append_log=(
@@ -935,8 +937,8 @@ def _poll_main_deploy_until_done(
         if rec is None or rec.get("status") != "deploying":
             return
         try:
-            res = get_branch_ci_status(
-                token, repo, base_branch, head_sha=merge_sha, event="push"
+            res = get_latest_main_deploy_status(
+                token, repo, base_branch=base_branch, merge_sha=merge_sha
             )
         except Exception:
             continue
@@ -946,21 +948,26 @@ def _poll_main_deploy_until_done(
                 status="deploying",
                 current_stage="deploy",
                 ci_status="deploying",
-                ci_summary=res.summary,
+                ci_summary=res.summary or None,
                 ci_run_url=res.run_url,
             )
             _schedule_snapshot_sqlite(store, obj_store)
             continue
         if res.ci_status == "passed":
+            diff_ok: DiffReport | None = rec.get("diff_report")
+            if diff_ok is not None and diff_ok.debug_history:
+                updated_hist = list(diff_ok.debug_history)
+                updated_hist[-1] = {**updated_hist[-1], "resolved": True}
+                store.update_diff_report(job_id, diff_ok.model_copy(update={"debug_history": updated_hist}))
             store.update_ci_state(
                 job_id=job_id,
                 status="deployed",
                 current_stage="done",
                 ci_status="passed",
-                ci_summary=res.summary,
+                ci_summary=res.summary or None,
                 ci_run_url=res.run_url,
                 ci_gate_active=False,
-                append_log="deploy: main workflow (test -> build-and-push -> deploy) succeeded",
+                append_log="deploy: main workflow (test -> docker-sandbox -> publish -> deploy) succeeded",
             )
             _schedule_snapshot_sqlite(store, obj_store)
             _metrics.record_job_status("deployed")
@@ -2354,12 +2361,60 @@ def refresh_ci_status(
             summary=rec.get("ci_summary", []),
         )
 
-    token, repo, _, _, _ = _resolve_github_config(principal, settings, store=store)
+    token, repo, base_branch, _, _ = _resolve_github_config(principal, settings, store=store)
     target_repo = rec.get("target_repo") or repo
-    if (
+    if _has_secret(token) and target_repo and rec.get("status") in {"deploying", "deploy_failed"}:
+        assert token is not None
+        try:
+            merge_sha = rec.get("head_sha") if rec.get("status") == "deploying" else None
+            res = get_latest_main_deploy_status(
+                token, target_repo, base_branch=base_branch, merge_sha=merge_sha
+            )
+            new_status = rec["status"]
+            new_stage = rec["current_stage"]
+            new_ci_status = rec.get("ci_status") or "deploying"
+            log_line = None
+            gate_val: bool | None = None
+            if res.ci_status == "passed":
+                new_status, new_stage, new_ci_status, gate_val = "deployed", "done", "passed", False
+                log_line = f"deploy: live GitHub run on {target_repo}/{base_branch} succeeded"
+                diff_ok: DiffReport | None = rec.get("diff_report")
+                if diff_ok is not None and diff_ok.debug_history:
+                    updated_hist = list(diff_ok.debug_history)
+                    updated_hist[-1] = {**updated_hist[-1], "resolved": True}
+                    store.update_diff_report(job_id, diff_ok.model_copy(update={"debug_history": updated_hist}))
+                _metrics.record_job_status("deployed")
+            elif res.ci_status == "failed":
+                new_status, new_stage, new_ci_status = "deploy_failed", "deploy_failed", "failed"
+            elif res.ci_status == "pending":
+                new_status, new_stage, new_ci_status = "deploying", "deploy", "deploying"
+
+            store.update_ci_state(
+                job_id=job_id,
+                status=new_status,
+                current_stage=new_stage,
+                ci_status=new_ci_status,
+                ci_summary=res.summary or None,
+                ci_run_url=res.run_url,
+                ci_gate_active=gate_val,
+                append_log=log_line,
+            )
+            _schedule_snapshot_sqlite(store, obj_store)
+            rec = store.get_job(job_id) or rec
+        except httpx.HTTPStatusError as exc:
+            raise HTTPException(
+                status_code=502,
+                detail=f"GitHub Actions status check returned HTTP {exc.response.status_code}.",
+            ) from exc
+        except httpx.HTTPError as exc:
+            raise HTTPException(
+                status_code=502,
+                detail=f"GitHub API request failed: {type(exc).__name__}",
+            ) from exc
+    elif (
         _has_secret(token)
         and target_repo
-        and rec.get("status") not in {"deploying", "deployed", "deploy_failed"}
+        and rec.get("status") != "deployed"
         and rec.get("ci_status") not in {"passed", "deploying"}
     ):
         assert token is not None
@@ -2659,7 +2714,7 @@ def trigger_deploy_auto_debug(
     ):
         try:
             enable_actions_workflow_write(token, target_repo)
-            run_id, run_url = rerun_failed_workflow_jobs(token, target_repo, branch_name=base_branch, event="push")
+            run_id, run_url, run_sha = rerun_failed_workflow_jobs(token, target_repo, branch_name=base_branch, event="push")
         except httpx.HTTPStatusError as exc:
             raise HTTPException(status_code=502, detail=f"GitHub rerun returned HTTP {exc.response.status_code}.") from exc
         except httpx.HTTPError as exc:
@@ -2672,11 +2727,11 @@ def trigger_deploy_auto_debug(
             store, obj_store, job_id, diff, attempt_num, job_name,
             "GHCRPermissions", msg, [],
             status="deploying", ci_status="deploying", current_stage="deploy",
-            ci_run_url=run_url,
+            head_sha=run_sha, ci_run_url=run_url,
             log_line=f"deploy_debug: attempt {attempt_num}/{settings.max_debug_retries} — {msg}",
         )
         _get_executor(settings.max_worker_threads).submit(
-            _poll_main_deploy_until_done, job_id, token, target_repo, base_branch, None, store, obj_store,
+            _poll_main_deploy_until_done, job_id, token, target_repo, base_branch, run_sha, store, obj_store,
         )
         return CIDebugResponse(
             job_id=job_id, status="deploying", debug_attempt=attempt_num,
@@ -2700,7 +2755,7 @@ def trigger_deploy_auto_debug(
     if any(m in low for m in infra_markers):
         synced = _sync_linked_clouds_to_repo(principal, settings, store, token, target_repo, job_id)
         try:
-            run_id, run_url = rerun_failed_workflow_jobs(token, target_repo, branch_name=base_branch, event="push")
+            run_id, run_url, run_sha = rerun_failed_workflow_jobs(token, target_repo, branch_name=base_branch, event="push")
         except httpx.HTTPStatusError as exc:
             raise HTTPException(status_code=502, detail=f"GitHub rerun returned HTTP {exc.response.status_code}.") from exc
         except httpx.HTTPError as exc:
@@ -2711,11 +2766,11 @@ def trigger_deploy_auto_debug(
             store, obj_store, job_id, diff, attempt_num, job_name,
             "CloudConfigOrTransient", msg, [],
             status="deploying", ci_status="deploying", current_stage="deploy",
-            ci_run_url=run_url,
+            head_sha=run_sha, ci_run_url=run_url,
             log_line=f"deploy_debug: attempt {attempt_num}/{settings.max_debug_retries} — {msg}",
         )
         _get_executor(settings.max_worker_threads).submit(
-            _poll_main_deploy_until_done, job_id, token, target_repo, base_branch, None, store, obj_store,
+            _poll_main_deploy_until_done, job_id, token, target_repo, base_branch, run_sha, store, obj_store,
         )
         return CIDebugResponse(
             job_id=job_id, status="deploying", debug_attempt=attempt_num,
@@ -2803,7 +2858,7 @@ def trigger_deploy_auto_debug(
 
     # 5) Fallback: re-run failed deploy workflow jobs directly on base_branch.
     try:
-        run_id, run_url = rerun_failed_workflow_jobs(token, target_repo, branch_name=base_branch, event="push")
+        run_id, run_url, run_sha = rerun_failed_workflow_jobs(token, target_repo, branch_name=base_branch, event="push")
     except httpx.HTTPStatusError as exc:
         raise HTTPException(status_code=502, detail=f"GitHub rerun returned HTTP {exc.response.status_code}.") from exc
     except httpx.HTTPError as exc:
@@ -2819,12 +2874,12 @@ def trigger_deploy_auto_debug(
         "DeployRerun", msg, [],
         status=new_status, ci_status="deploying" if run_id else "failed",
         current_stage="deploy" if run_id else "deploy_failed",
-        ci_run_url=run_url,
+        head_sha=run_sha, ci_run_url=run_url,
         log_line=f"deploy_debug: attempt {attempt_num}/{settings.max_debug_retries} — {msg}",
     )
     if run_id:
         _get_executor(settings.max_worker_threads).submit(
-            _poll_main_deploy_until_done, job_id, token, target_repo, base_branch, None, store, obj_store,
+            _poll_main_deploy_until_done, job_id, token, target_repo, base_branch, run_sha, store, obj_store,
         )
     return CIDebugResponse(
         job_id=job_id, status=new_status, debug_attempt=attempt_num,
@@ -2862,6 +2917,7 @@ def complete_ci_gated_job(
     msg = "Job finalized after CI/CD verification."
     final_status = "completed"
     final_stage = "done"
+    merge_sha: str | None = None
     if payload.merge_pr:
         token, repo, base_branch, _, _ = _resolve_github_config(principal, settings, store=store)
         target_repo = rec.get("target_repo") or repo
@@ -2909,6 +2965,7 @@ def complete_ci_gated_job(
         status=final_status,
         current_stage=final_stage,
         ci_status="deploying" if final_status == "deploying" else (rec.get("ci_status") or "passed"),
+        head_sha=merge_sha,
         ci_gate_active=False,
         append_log=f"complete: {msg}",
     )

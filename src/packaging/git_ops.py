@@ -315,6 +315,13 @@ def get_branch_ci_status(
             sha_runs = [r for r in runs if r.get("head_sha") == head_sha]
             if sha_runs:
                 runs = sha_runs
+        # Keep only the newest run per workflow so re-runs/newer commits supersede old failures.
+        latest_by_wf: dict[str, dict[str, Any]] = {}
+        for run in sorted(runs, key=lambda r: int(r.get("id") or 0), reverse=True):
+            wf_key = str(run.get("workflow_id") or run.get("name") or "workflow")
+            if wf_key not in latest_by_wf:
+                latest_by_wf[wf_key] = run
+        runs = list(latest_by_wf.values())
 
         for run in runs:
             status = str(run.get("status") or "queued")
@@ -354,6 +361,72 @@ def get_branch_ci_status(
     if any(item["conclusion"] in fail_conclusions for item in summary):
         return CIStatusResult(ci_status="failed", summary=summary, run_url=run_url)
     if all(item["conclusion"] in {"success", "neutral", "skipped"} for item in summary):
+        return CIStatusResult(ci_status="passed", summary=summary, run_url=run_url)
+    return CIStatusResult(ci_status="pending", summary=summary, run_url=run_url)
+
+
+def get_latest_main_deploy_status(
+    github_token: SecretStr | str,
+    github_repo: str,
+    base_branch: str = "main",
+    merge_sha: str | None = None,
+) -> CIStatusResult:
+    """Fetch the latest push/workflow_dispatch deploy run and its live job list on base_branch."""
+    validate_repo_and_branch(github_repo, base_branch)
+    api_base = f"https://api.github.com/repos/{github_repo}"
+    fail_conclusions = {"failure", "cancelled", "timed_out", "action_required", "startup_failure"}
+
+    with httpx.Client(timeout=20.0, headers=_headers(github_token)) as client:
+        runs_resp = client.get(
+            f"{api_base}/actions/runs",
+            params={"branch": base_branch, "per_page": 15},
+        )
+        runs_resp.raise_for_status()
+        all_runs = [
+            r for r in (runs_resp.json().get("workflow_runs") or [])
+            if str(r.get("event") or "") in {"push", "workflow_dispatch"}
+        ]
+        if merge_sha:
+            matched = [r for r in all_runs if r.get("head_sha") == merge_sha]
+            if not matched:
+                return CIStatusResult(ci_status="pending", summary=[], run_url=None)
+            all_runs = matched
+        if not all_runs:
+            return CIStatusResult(ci_status="pending", summary=[], run_url=None)
+
+        latest = max(all_runs, key=lambda r: int(r.get("id") or 0))
+        run_id = int(latest["id"])
+        run_status = str(latest.get("status") or "queued")
+        run_conclusion = str(latest.get("conclusion") or "")
+        run_url = str(latest.get("html_url") or "") or None
+
+        summary: list[dict[str, str]] = []
+        jobs_resp = client.get(f"{api_base}/actions/runs/{run_id}/jobs")
+        if jobs_resp.status_code == 200:
+            for j in jobs_resp.json().get("jobs") or []:
+                summary.append(
+                    {
+                        "name": str(j.get("name") or "job"),
+                        "status": str(j.get("status") or "queued"),
+                        "conclusion": str(j.get("conclusion") or ""),
+                        "url": str(j.get("html_url") or run_url or ""),
+                    }
+                )
+        if not summary:
+            summary.append(
+                {
+                    "name": str(latest.get("name") or "deploy"),
+                    "status": run_status,
+                    "conclusion": run_conclusion,
+                    "url": run_url or "",
+                }
+            )
+
+    if run_status != "completed":
+        return CIStatusResult(ci_status="pending", summary=summary, run_url=run_url)
+    if run_conclusion in fail_conclusions or any(item["conclusion"] in fail_conclusions for item in summary):
+        return CIStatusResult(ci_status="failed", summary=summary, run_url=run_url)
+    if run_conclusion in {"success", "neutral", "skipped"}:
         return CIStatusResult(ci_status="passed", summary=summary, run_url=run_url)
     return CIStatusResult(ci_status="pending", summary=summary, run_url=run_url)
 
@@ -400,6 +473,13 @@ def fetch_failed_ci_logs(
             sha_runs = [r for r in runs if r.get("head_sha") == head_sha]
             if sha_runs:
                 runs = sha_runs
+        # Keep only the newest run per workflow so re-runs/newer commits supersede old failures.
+        latest_by_wf: dict[str, dict[str, Any]] = {}
+        for run in sorted(runs, key=lambda r: int(r.get("id") or 0), reverse=True):
+            wf_key = str(run.get("workflow_id") or run.get("name") or "workflow")
+            if wf_key not in latest_by_wf:
+                latest_by_wf[wf_key] = run
+        runs = list(latest_by_wf.values())
         failed_run = next((r for r in runs if r.get("conclusion") in fail_conclusions), None)
         if failed_run is None and event and not head_sha:
             fallback_resp = client.get(
@@ -450,7 +530,7 @@ def rerun_failed_workflow_jobs(
     github_repo: str,
     branch_name: str = "main",
     event: str | None = "push",
-) -> tuple[int | None, str | None]:
+) -> tuple[int | None, str | None, str | None]:
     """Re-run failed jobs (or full run) for the latest failed Actions run on branch_name."""
     validate_repo_and_branch(github_repo, branch_name)
     api_base = f"https://api.github.com/repos/{github_repo}"
@@ -473,15 +553,16 @@ def rerun_failed_workflow_jobs(
             fb_runs = fb_resp.json().get("workflow_runs") or []
             failed_run = next((r for r in fb_runs if r.get("conclusion") in fail_conclusions), None)
         if failed_run is None:
-            return (None, None)
+            return (None, None, None)
 
         run_id = int(failed_run["id"])
         run_url = str(failed_run.get("html_url") or "") or None
+        run_sha = str(failed_run.get("head_sha") or "") or None
         rerun_resp = client.post(f"{api_base}/actions/runs/{run_id}/rerun-failed-jobs")
         if rerun_resp.status_code in {404, 409, 422}:
             rerun_resp = client.post(f"{api_base}/actions/runs/{run_id}/rerun")
         rerun_resp.raise_for_status()
-        return (run_id, run_url)
+        return (run_id, run_url, run_sha)
 
 
 def open_fix_branch_pr(
