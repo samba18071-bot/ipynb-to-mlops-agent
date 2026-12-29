@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { Suspense, lazy, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   Activity,
   Box,
@@ -37,7 +37,6 @@ import {
   computeStageStates,
   formatBytes,
 } from '@/lib/constants';
-import { PipelineScene3D } from '@/scene/PipelineScene3D';
 import type {
   CloudAccountInfo,
   DeployTarget,
@@ -51,6 +50,9 @@ import type {
 } from '@/types';
 
 const DEFAULT_CONFIG: PipelineConfig = { github_configured: false };
+const PipelineScene3D = lazy(() =>
+  import('@/scene/PipelineScene3D').then((m) => ({ default: m.PipelineScene3D })),
+);
 
 export default function App() {
   const [config, setConfig] = useState<PipelineConfig>(DEFAULT_CONFIG);
@@ -494,21 +496,23 @@ export default function App() {
 
   return (
     <div className="app-shell" data-mode={mode}>
-      {/* Live Interactive 3D WebGL LangGraph Pipeline */}
-      <PipelineScene3D
-        mode={mode}
-        stageStates={stageStates}
-        selectedStage={selectedStage}
-        currentStep={currentStep}
-        hudHidden={hudHidden}
-        cameraResetKey={cameraResetKey}
-        onSelectStage={(id) => {
-          setSelectedStage(id);
-          if (currentStep === 1 && jobData) {
-            setCurrentStep(2);
-          }
-        }}
-      />
+      {/* Live Interactive 3D WebGL LangGraph Pipeline (lazy-loaded so HUD is instant) */}
+      <Suspense fallback={<div className={`scene-fallback ${mode}`} aria-hidden="true" />}>
+        <PipelineScene3D
+          mode={mode}
+          stageStates={stageStates}
+          selectedStage={selectedStage}
+          currentStep={currentStep}
+          hudHidden={hudHidden}
+          cameraResetKey={cameraResetKey}
+          onSelectStage={(id) => {
+            setSelectedStage(id);
+            if (currentStep === 1 && jobData) {
+              setCurrentStep(2);
+            }
+          }}
+        />
+      </Suspense>
 
       {/* Floating Glass Control Plane HUD */}
       <div className="hud-layer">

@@ -151,10 +151,10 @@ function StageNodeMesh({
       case 'hex':
         return <cylinderGeometry args={[0.62, 0.62, 0.68, 6]} />;
       case 'torus':
-        return <torusGeometry args={[0.48, 0.14, 16, 40]} />;
+        return <torusGeometry args={[0.48, 0.14, 12, 24]} />;
       case 'sphere':
       default:
-        return <sphereGeometry args={[0.64, 32, 32]} />;
+        return <sphereGeometry args={[0.64, 18, 18]} />;
     }
   };
 
@@ -173,7 +173,7 @@ function StageNodeMesh({
       onPointerOut={() => setHovered(false)}
     >
       {/* Core mesh */}
-      <mesh ref={coreRef} castShadow>
+      <mesh ref={coreRef}>
         {renderGeometry()}
         <meshStandardMaterial
           color={state === 'pending' ? (isLoop ? (meta.id === 'repair' ? '#b45309' : '#be123c') : MODE_THEME[mode].nodeIdle) : mainColor}
@@ -198,7 +198,7 @@ function StageNodeMesh({
       {/* Rotating orbital ring for key/selected/active nodes */}
       {(selected || state === 'active' || state === 'failed' || meta.id === 'judge' || meta.id === 'ci_cd' || meta.id === 'done') && (
         <mesh ref={haloRef} rotation={[Math.PI / 2.25, 0, 0]}>
-          <torusGeometry args={[1.02, 0.025, 12, 64]} />
+          <torusGeometry args={[1.02, 0.025, 8, 36]} />
           <meshBasicMaterial
             color={selected ? '#f8fafc' : state === 'failed' ? '#ef4444' : state === 'done' ? '#10b981' : MODE_THEME[mode].primary}
             transparent
@@ -269,7 +269,7 @@ function EnergyConduit({
       mid.z += (start.z + end.z) * 0.15;
     }
     const c = new THREE.CatmullRomCurve3([start, mid, end]);
-    const g = new THREE.TubeGeometry(c, 32, kind === 'main' ? 0.048 : 0.032, 8, false);
+    const g = new THREE.TubeGeometry(c, 16, kind === 'main' ? 0.048 : 0.032, 6, false);
     return { curve: c, tubeGeo: g };
   }, [from.position, to.position, kind]);
 
@@ -339,11 +339,11 @@ function HorizonRings({ mode }: { mode: PipelineMode }) {
   return (
     <group position={[0.5, 0.2, -7.5]} rotation={[0.18, -0.05, 0]}>
       <mesh ref={outerRef}>
-        <torusGeometry args={[12.5, 0.03, 12, 128]} />
+        <torusGeometry args={[12.5, 0.03, 8, 64]} />
         <meshBasicMaterial color={MODE_THEME[mode].primary} transparent opacity={0.14} />
       </mesh>
       <mesh ref={innerRef} rotation={[0.22, 0.12, 0]}>
-        <torusGeometry args={[9.4, 0.025, 10, 128]} />
+        <torusGeometry args={[9.4, 0.025, 8, 64]} />
         <meshBasicMaterial color={MODE_THEME[mode].accent} transparent opacity={0.12} />
       </mesh>
     </group>
@@ -492,7 +492,7 @@ export function PipelineScene3D({
       <SceneErrorBoundary fallback={fallback}>
         <Canvas
           camera={{ position: [0.45, 2.2, 18.8], fov: 44, near: 0.1, far: 120 }}
-          dpr={[1, 2]}
+          dpr={[1, 1.5]}
           gl={{
             antialias: true,
             toneMapping: THREE.ACESFilmicToneMapping,
@@ -513,12 +513,12 @@ export function PipelineScene3D({
           <HorizonRings mode={mode} />
 
           <Sparkles
-            count={130}
+            count={55}
             scale={[26, 11, 14]}
             position={[0.5, 0.3, -1]}
             size={3.2}
-            speed={0.32}
-            opacity={0.78}
+            speed={0.3}
+            opacity={0.76}
             color={theme.primary}
           />
 

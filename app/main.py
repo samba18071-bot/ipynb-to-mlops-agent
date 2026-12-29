@@ -25,6 +25,7 @@ from fastapi import (
     Response,
     UploadFile,
 )
+from fastapi.middleware.gzip import GZipMiddleware
 from fastapi.responses import FileResponse, HTMLResponse, PlainTextResponse, RedirectResponse, StreamingResponse
 from pydantic import SecretStr
 
@@ -164,6 +165,11 @@ def get_object_store(settings: Settings = Depends(get_settings)) -> ObjectStore:
         return obj
 
 
+_snapshot_lock = threading.Lock()
+_snapshot_timer: threading.Timer | None = None
+_snapshot_pending: tuple[JobStore, ObjectStore] | None = None
+
+
 def _snapshot_sqlite_to_object_store(store: JobStore, obj_store: ObjectStore | None) -> None:
     if obj_store is not None and store.backend_name == "sqlite" and obj_store.backend_name != "local":
         try:
@@ -176,6 +182,32 @@ def _snapshot_sqlite_to_object_store(store: JobStore, obj_store: ObjectStore | N
                 )
         except Exception as exc:
             log_json_event("db_snapshot_error", error=type(exc).__name__)
+
+
+def _flush_pending_snapshot() -> None:
+    global _snapshot_timer, _snapshot_pending
+    with _snapshot_lock:
+        _snapshot_timer = None
+        pair = _snapshot_pending
+        _snapshot_pending = None
+    if pair is not None:
+        _snapshot_sqlite_to_object_store(pair[0], pair[1])
+
+
+def _schedule_snapshot_sqlite(
+    store: JobStore, obj_store: ObjectStore | None, delay_seconds: float = 0.8
+) -> None:
+    """Coalesce rapid SQLite mutations into a single non-blocking Blob snapshot."""
+    if obj_store is None or store.backend_name != "sqlite" or obj_store.backend_name == "local":
+        return
+    global _snapshot_timer, _snapshot_pending
+    with _snapshot_lock:
+        _snapshot_pending = (store, obj_store)
+        if _snapshot_timer is None:
+            t = threading.Timer(delay_seconds, _flush_pending_snapshot)
+            t.daemon = True
+            _snapshot_timer = t
+            t.start()
 
 
 def get_job_store(settings: Settings = Depends(get_settings)) -> JobStore:
@@ -220,6 +252,7 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         if _executor is not None:
             _executor.shutdown(wait=True)
             _executor = None
+    _flush_pending_snapshot()
 
 
 app = FastAPI(
@@ -228,6 +261,23 @@ app = FastAPI(
     description="Multi-tenant MLOps control plane for refactoring notebooks, .pkl models, and .zip repos into verified cloud deployments.",
     lifespan=lifespan,
 )
+
+
+class _SafeGZipMiddleware:
+    """Apply gzip compression to API/static assets without buffering SSE streams."""
+
+    def __init__(self, asgi_app: Any, minimum_size: int = 1024) -> None:
+        self._gzip = GZipMiddleware(asgi_app, minimum_size=minimum_size)
+        self._app = asgi_app
+
+    async def __call__(self, scope: Any, receive: Any, send: Any) -> None:
+        if scope.get("type") == "http" and not str(scope.get("path", "")).endswith("/events"):
+            await self._gzip(scope, receive, send)
+            return
+        await self._app(scope, receive, send)
+
+
+app.add_middleware(_SafeGZipMiddleware, minimum_size=1024)
 
 
 @app.middleware("http")
@@ -508,7 +558,7 @@ def _run_pipeline_job(
                     )
                 except Exception as exc:
                     log_json_event("artifact_upload_error", job_id=job_id, error=type(exc).__name__)
-            _snapshot_sqlite_to_object_store(store, obj_store)
+            _schedule_snapshot_sqlite(store, obj_store)
         _metrics.record_job_status(merged_state["status"])
         _metrics.record_pipeline_run(
             pipeline_mode,
@@ -526,7 +576,7 @@ def _run_pipeline_job(
         logs = list(merged_state.get("stage_logs", []))
         logs.append(f"error: {safe_msg}")
         store.fail_job(job_id, safe_msg, stage_logs=logs)
-        _snapshot_sqlite_to_object_store(store, obj_store)
+        _schedule_snapshot_sqlite(store, obj_store)
         _metrics.record_job_status("failed")
         _metrics.record_pipeline_run(pipeline_mode, "failed", duration_s=time.perf_counter() - started)
         log_json_event("job_failed", job_id=job_id, mode=pipeline_mode, error=safe_msg)
@@ -632,7 +682,7 @@ def _run_ci_auto_debug(
             ci_status="failed",
             append_log=f"debug: CI attempt {attempt_num}/{settings.max_debug_retries} skipped commit — {reason}",
         )
-        _snapshot_sqlite_to_object_store(store, obj_store)
+        _schedule_snapshot_sqlite(store, obj_store)
         return CIDebugResponse(
             job_id=job_id,
             status="ci_failed",
@@ -671,7 +721,7 @@ def _run_ci_auto_debug(
             f"{', '.join(result.patched_paths)} ({result.diagnosis.error_type}) and pushed to {branch_name}"
         ),
     )
-    _snapshot_sqlite_to_object_store(store, obj_store)
+    _schedule_snapshot_sqlite(store, obj_store)
     return CIDebugResponse(
         job_id=job_id,
         status="awaiting_ci",
@@ -695,8 +745,8 @@ def _poll_ci_until_done(
     llm_client: LLMClient | None = None,
     settings: Settings | None = None,
     auto_debug: bool = False,
-    max_polls: int = 60,
-    interval_seconds: float = 10.0,
+    max_polls: int = 120,
+    interval_seconds: float = 5.0,
 ) -> None:
     import time
 
@@ -719,7 +769,7 @@ def _poll_ci_until_done(
                 ci_summary=res.summary,
                 ci_run_url=res.run_url,
             )
-            _snapshot_sqlite_to_object_store(store, obj_store)
+            _schedule_snapshot_sqlite(store, obj_store)
             continue
         if res.ci_status == "passed":
             diff: DiffReport | None = rec.get("diff_report")
@@ -736,7 +786,7 @@ def _poll_ci_until_done(
                 ci_run_url=res.run_url,
                 append_log="ci_cd: all GitHub Actions checks passed — download and merge unlocked",
             )
-            _snapshot_sqlite_to_object_store(store, obj_store)
+            _schedule_snapshot_sqlite(store, obj_store)
             return
         if res.ci_status == "failed":
             store.update_ci_state(
@@ -748,7 +798,7 @@ def _poll_ci_until_done(
                 ci_run_url=res.run_url,
                 append_log="ci_cd: GitHub Actions check failed — completion blocked until resolved",
             )
-            _snapshot_sqlite_to_object_store(store, obj_store)
+            _schedule_snapshot_sqlite(store, obj_store)
             can_debug = (
                 auto_debug
                 and llm_client is not None
@@ -785,8 +835,8 @@ def _poll_main_deploy_until_done(
     merge_sha: str | None,
     store: JobStore,
     obj_store: ObjectStore | None = None,
-    max_polls: int = 90,
-    interval_seconds: float = 10.0,
+    max_polls: int = 180,
+    interval_seconds: float = 5.0,
 ) -> None:
     import time
 
@@ -810,7 +860,7 @@ def _poll_main_deploy_until_done(
                 ci_summary=res.summary,
                 ci_run_url=res.run_url,
             )
-            _snapshot_sqlite_to_object_store(store, obj_store)
+            _schedule_snapshot_sqlite(store, obj_store)
             continue
         if res.ci_status == "passed":
             store.update_ci_state(
@@ -823,7 +873,7 @@ def _poll_main_deploy_until_done(
                 ci_gate_active=False,
                 append_log="deploy: main workflow (test -> build-and-push -> deploy) succeeded",
             )
-            _snapshot_sqlite_to_object_store(store, obj_store)
+            _schedule_snapshot_sqlite(store, obj_store)
             _metrics.record_job_status("deployed")
             return
         if res.ci_status == "failed":
@@ -836,7 +886,7 @@ def _poll_main_deploy_until_done(
                 ci_run_url=res.run_url,
                 append_log="deploy: main workflow failed during build-and-push or deploy",
             )
-            _snapshot_sqlite_to_object_store(store, obj_store)
+            _schedule_snapshot_sqlite(store, obj_store)
             _metrics.record_job_status("deploy_failed")
             return
 
@@ -1625,7 +1675,7 @@ async def upload_notebook(
         pipeline_mode=mode,
     )
     _audit(store, principal, "job.upload", job_id, metadata={"mode": mode, "input_type": input_type})
-    _snapshot_sqlite_to_object_store(store, obj_store)
+    _schedule_snapshot_sqlite(store, obj_store)
     _metrics.record_upload(input_type)
 
     if sync:
@@ -1681,7 +1731,7 @@ async def upload_notebook(
                 "sandbox_timeout_seconds": settings.sandbox_timeout_seconds,
             }
         )
-        _snapshot_sqlite_to_object_store(store, obj_store)
+        _schedule_snapshot_sqlite(store, obj_store)
         response.status_code = 202
         return UploadResponse(
             job_id=job_id,
@@ -2002,7 +2052,7 @@ def delete_job_endpoint(
     if not deleted_db and not deleted_ws:
         raise HTTPException(status_code=404, detail=f"Job {job_id} not found")
     _audit(store, principal, "job.delete", job_id)
-    _snapshot_sqlite_to_object_store(store, obj_store)
+    _schedule_snapshot_sqlite(store, obj_store)
     return {"deleted": True, "job_id": job_id}
 
 
@@ -2104,7 +2154,7 @@ def deploy_job_to_github(
             ci_gate_active=True,
             append_log=f"ci_cd: opened PR #{result.pr_number}; waiting for GitHub Actions to pass",
         )
-        _snapshot_sqlite_to_object_store(store, obj_store)
+        _schedule_snapshot_sqlite(store, obj_store)
         llm_client = _resolve_llm_client(principal, settings, fallback_llm, store=store)
         _get_executor(settings.max_worker_threads).submit(
             _poll_ci_until_done,
@@ -2142,7 +2192,7 @@ def deploy_job_to_github(
         ci_gate_active=False,
         append_log=f"deploy: opened PR #{result.pr_number} on {repo}",
     )
-    _snapshot_sqlite_to_object_store(store, obj_store)
+    _schedule_snapshot_sqlite(store, obj_store)
     return DeployResponse(
         job_id=job_id,
         status="pr_opened",
@@ -2207,7 +2257,7 @@ def refresh_ci_status(
                 ci_run_url=res.run_url,
                 append_log=log_line,
             )
-            _snapshot_sqlite_to_object_store(store, obj_store)
+            _schedule_snapshot_sqlite(store, obj_store)
             rec = store.get_job(job_id) or rec
         except httpx.HTTPStatusError as exc:
             raise HTTPException(
@@ -2387,7 +2437,7 @@ def complete_ci_gated_job(
         ci_gate_active=False,
         append_log=f"complete: {msg}",
     )
-    _snapshot_sqlite_to_object_store(store, obj_store)
+    _schedule_snapshot_sqlite(store, obj_store)
     return DeployResponse(
         job_id=job_id,
         status=final_status,
