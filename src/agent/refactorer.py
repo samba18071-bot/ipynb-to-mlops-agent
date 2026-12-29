@@ -18,6 +18,7 @@ PROTECTED_INFRA_KEYS = {
     ".dockerignore",
     ".dvcignore",
     "dvc.yaml",
+    ".github/workflows/ci.yml",
     ".github/workflows/ci-cd.yml",
     "requirements.txt",
     "src/mlflow_utils.py",
@@ -77,6 +78,7 @@ def render_template_files(
     req_lines = sorted(set(pins + ["pytest==8.3.4", "httpx==0.28.0"]))
 
     dockerfile_tpl = env.get_template("dockerfile.j2")
+    ci_tpl = env.get_template("github_ci.yml.j2")
     cicd_tpl = env.get_template("github_cicd.yml.j2")
     dvc_tpl = env.get_template("dvc.yaml.j2")
     prom_tpl = env.get_template("prometheus.yml.j2")
@@ -104,6 +106,7 @@ def render_template_files(
         ".dockerignore": dockerignore,
         ".dvcignore": dvcignore,
         "dvc.yaml": dvc_tpl.render(app_name=app_name),
+        ".github/workflows/ci.yml": ci_tpl.render(),
         ".github/workflows/ci-cd.yml": cicd_tpl.render(
             app_name=app_name,
             deploy_targets=normalized_targets,

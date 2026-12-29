@@ -12,6 +12,7 @@ ALLOWED_LLMOPS_TOP_DIRS = {"src", "app", "tests"}
 LLMOPS_PROTECTED_KEYS = {
     "Dockerfile",
     ".dockerignore",
+    ".github/workflows/ci.yml",
     ".github/workflows/ci-cd.yml",
     "requirements.txt",
     "prompts/registry.yaml",
@@ -120,6 +121,7 @@ def render_llmops_template_files(
     )
 
     dockerfile_tpl = env.get_template("dockerfile.j2")
+    ci_tpl = env.get_template("llmops_ci.yml.j2")
     cicd_tpl = env.get_template("llmops_cicd.yml.j2")
     prom_tpl = env.get_template("prometheus.yml.j2")
     alerts_tpl = env.get_template("alerts.yml.j2")
@@ -133,6 +135,7 @@ def render_llmops_template_files(
         "requirements.txt": "\n".join(req_lines) + "\n",
         "Dockerfile": dockerfile_tpl.render(app_name=app_name, port=8000),
         ".dockerignore": dockerignore,
+        ".github/workflows/ci.yml": ci_tpl.render(),
         ".github/workflows/ci-cd.yml": cicd_tpl.render(
             app_name=app_name,
             deploy_targets=normalized_targets,

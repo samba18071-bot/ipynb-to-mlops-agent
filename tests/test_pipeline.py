@@ -267,13 +267,29 @@ def test_end_to_end_pipeline_and_self_repair(tmp_path: Path) -> None:
         assert zip_resp.status_code == 200
         with zipfile.ZipFile(io.BytesIO(zip_resp.content)) as zf:
             names = set(zf.namelist())
-            assert {"diff_report.json", ".github/workflows/ci-cd.yml", "Dockerfile", ".dockerignore"} <= names
+            assert {
+                "diff_report.json",
+                ".github/workflows/ci.yml",
+                ".github/workflows/ci-cd.yml",
+                "Dockerfile",
+                ".dockerignore",
+            } <= names
+
+            ci_only = zf.read(".github/workflows/ci.yml").decode("utf-8")
+            parsed_ci = yaml.safe_load(ci_only)
+            ci_triggers = parsed_ci.get("on") or parsed_ci.get(True)
+            assert list(ci_triggers.keys()) == ["pull_request"]
+            assert set(parsed_ci["jobs"].keys()) == {"test", "docker-sandbox"}
+            assert all("if" not in j for j in parsed_ci["jobs"].values())
 
             cicd = zf.read(".github/workflows/ci-cd.yml").decode("utf-8")
             parsed_yaml = yaml.safe_load(cicd)
+            cicd_triggers = parsed_yaml.get("on") or parsed_yaml.get(True)
+            assert "push" in cicd_triggers and "workflow_dispatch" in cicd_triggers
+            assert "pull_request" not in cicd_triggers
+            assert all("if" not in j for j in parsed_yaml["jobs"].values())
             assert parsed_yaml["permissions"] == {"contents": "read"}
             assert parsed_yaml["jobs"]["build-and-push"]["permissions"]["id-token"] == "write"
-            assert "workflow_dispatch" in parsed_yaml["jobs"]["build-and-push"]["if"]
             assert parsed_yaml["jobs"]["deploy"]["permissions"]["id-token"] == "write"
             assert parsed_yaml["jobs"]["deploy"]["environment"] == "production"
             assert "azure/login@v2" in cicd
@@ -1856,6 +1872,7 @@ def test_gcp_cicd_templates_mlops_and_llmops_and_static_cred_block(tmp_path: Pat
             yml = (test_settings.workspaces_dir / r.json()["job_id"] / "repo/.github/workflows/ci-cd.yml").read_text(encoding="utf-8")
             parsed = yaml.safe_load(yml)
             assert {"publish-ghcr", "build-and-push", "build-and-push-aws", "build-and-push-gcp", "deploy-gcp"} <= set(parsed["jobs"].keys())
+            assert all("if" not in j for j in parsed["jobs"].values())
             assert "google-github-actions/auth@v2" in yml
             assert "google-github-actions/deploy-cloudrun@v2" in yml
             assert "GCP_WORKLOAD_IDENTITY_PROVIDER" in yml
@@ -1872,7 +1889,12 @@ def test_gcp_cicd_templates_mlops_and_llmops_and_static_cred_block(tmp_path: Pat
             yml2 = (test_settings.workspaces_dir / r2.json()["job_id"] / "repo/.github/workflows/ci-cd.yml").read_text(encoding="utf-8")
             parsed2 = yaml.safe_load(yml2)
             assert "deploy-gcp" in parsed2["jobs"]
+            assert all("if" not in j for j in parsed2["jobs"].values())
             assert "evals/eval_suite.py" in yml2
+            ci2 = (test_settings.workspaces_dir / r2.json()["job_id"] / "repo/.github/workflows/ci.yml").read_text(encoding="utf-8")
+            parsed_ci2 = yaml.safe_load(ci2)
+            assert set(parsed_ci2["jobs"].keys()) == {"test-and-eval", "docker-sandbox"}
+            assert all("if" not in j for j in parsed_ci2["jobs"].values())
 
         # 3) Static GCP keys rejected by both judges
         bad_yml = "jobs:\n  d:\n    runs-on: ubuntu-latest\n    steps:\n      - uses: google-github-actions/auth@v2\n        with:\n          credentials_json: ${{ secrets.GCP_SA_KEY }}\n"

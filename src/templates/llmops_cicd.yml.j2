@@ -4,8 +4,6 @@ name: LLMOps CI/CD
 on:
   push:
     branches: ["main"]
-  pull_request:
-    branches: ["main"]
   workflow_dispatch:
 
 permissions:
@@ -70,7 +68,6 @@ jobs:
 {% raw %}
   publish-ghcr:
     needs: docker-sandbox
-    if: github.ref == 'refs/heads/main' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch')
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -97,7 +94,6 @@ jobs:
 {% raw %}
   build-and-push:
     needs: docker-sandbox
-    if: github.ref == 'refs/heads/main' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch')
     runs-on: ubuntu-latest
     permissions:
       id-token: write
@@ -164,7 +160,6 @@ jobs:
 {% raw %}
   deploy-aws:
     needs: docker-sandbox
-    if: github.ref == 'refs/heads/main' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch')
     runs-on: ubuntu-latest
     environment: production
     permissions:
@@ -196,7 +191,6 @@ jobs:
 {% raw %}
   deploy-gcp:
     needs: docker-sandbox
-    if: github.ref == 'refs/heads/main' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch')
     runs-on: ubuntu-latest
     environment: production
     permissions:
