@@ -34,7 +34,7 @@ Required keys:
 - "src/data.py": data loading and preprocessing functions. If the notebook uses sklearn built-in or synthetic data (load_iris, load_digits, make_classification, make_regression, generated arrays), src/data.py MUST create or load that same data in code and NEVER require an external CSV file. Use a configurable DATA_PATH env var only when the notebook actually reads a CSV.
 - "src/train.py": training with MLflow experiment tracking (using src.mlflow_utils), parameter/metric logging, and model export. For sklearn notebooks use an sklearn Pipeline and log_training_summary(params=..., metrics=..., model=pipeline). For notebooks whose primary framework is torch (deep learning), src/train.py MUST keep a PyTorch nn.Module and training loop, call start_mlflow_run(experiment_name='...') and log_training_summary(params=..., metrics=...) WITHOUT model=, and save the model with torch.save(model.state_dict(), 'models/model.pt'). NEVER replace a torch model with a scikit-learn estimator.
 - "src/predict.py": inference wrapper with explicit Pydantic BaseModel input/output schemas and Field constraints. For torch notebooks, rebuild the same nn.Module architecture, import torch lazily INSIDE functions (never at module import time), and load models/model.pt.
-- "app/main.py": FastAPI serving app using lifespan model loading, GET /health, and POST /predict
+- "app/main.py": FastAPI serving app using lifespan model loading, GET /health, and POST /predict. In predict handler, load model via getattr(app.state, 'model', None) (never via Depends(get_model) or app.state.model direct access). If model is None, attempt lazy load inside the handler; on FileNotFoundError raise HTTPException(503). This ensures empty/invalid request bodies return 422 before any model access.
 - "tests/test_smoke.py": pytest unit and FastAPI TestClient smoke tests (including 422 validation test). Do not call the real prediction path with a valid payload when the model may be missing.
 
 Rules:
@@ -43,7 +43,7 @@ Rules:
 - Use Pydantic v2 only: @field_validator / @model_validator (never @validator or @root_validator), and Field/conlist/constr arguments min_length/max_length/pattern (never min_items/max_items/regex).
 - Parse dates with pd.to_datetime(...) instead of .str.split("/").
 - Fit StandardScaler/preprocessors inside sklearn Pipeline AFTER train_test_split (never before splitting).
-- In src/train.py, import start_mlflow_run and log_training_summary from src.mlflow_utils. Use exactly this pattern: "with start_mlflow_run(experiment_name='...') as run:" followed by "log_training_summary(params={...}, metrics={...}, model=clf)". Do NOT pass "run" positionally or an "artifacts" argument to log_training_summary. Never pass deprecated use_label_encoder to XGBClassifier.
+- In src/train.py, import start_mlflow_run and log_training_summary from src.mlflow_utils. Use exactly this pattern: "with start_mlflow_run(experiment_name='...') as run:" followed by "log_training_summary(params={...}, metrics={...}, model=clf)". Do NOT pass "run" positionally or an "artifacts" argument to log_training_summary. src.mlflow_utils ONLY exports start_mlflow_run and log_training_summary (never import load_model from src.mlflow_utils). Never pass deprecated use_label_encoder to XGBClassifier.
 - In tests/test_smoke.py, do not assume models/model.pkl exists at test time (test GET /health and POST /predict 422 validation).
 - Rewrite hardcoded local/Colab paths to configurable environment variables or relative paths under data/.
 - Do NOT return Dockerfile, .github/workflows/ci-cd.yml, requirements.txt, or src/mlflow_utils.py (these are rendered deterministically).
@@ -173,9 +173,15 @@ def build_repair_prompt(issues: list[str], current_files: dict[str, str]) -> str
     joined_issues = "\n".join(issues)
     targeted = {k: v for k, v in editable_py.items() if k in joined_issues}
     selected = targeted or editable_py
+    syntax_hint = (
+        "\n- When a file has a SyntaxError, rewrite that entire Python file cleanly from scratch (do not preserve malformed lines)."
+        if any("SyntaxError" in issue for issue in issues)
+        else ""
+    )
     return (
         "Fix the following validation/judge issues in the generated Python files:\n"
         + "\n".join(f"- {issue}" for issue in issues)
+        + syntax_hint
         + "\n\nAffected Python files JSON:\n"
         + json.dumps(selected, separators=(",", ":"))
         + "\n\nReturn a JSON object containing ONLY the corrected Python files."

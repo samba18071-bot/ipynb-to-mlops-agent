@@ -52,6 +52,25 @@ class LLMClient(Protocol):
         ...
 
 
+CODE_FENCE_LINE_RE = re.compile(r"^\s*```(?:[a-zA-Z0-9_+-]*)?\s*$", re.MULTILINE)
+
+
+def _strip_code_fences(value: str) -> str:
+    """Remove markdown code fences that some LLMs wrap individual file contents in."""
+    if "```" not in value:
+        return value
+    text = value.strip()
+    m = re.match(r"^\s*```(?:[a-zA-Z0-9_+-]*)?\s*\n(.*?)\n\s*```\s*$", text, re.DOTALL)
+    if m:
+        return m.group(1)
+    lines = text.splitlines()
+    if lines and CODE_FENCE_LINE_RE.match(lines[0]):
+        lines = lines[1:]
+    if lines and CODE_FENCE_LINE_RE.match(lines[-1]):
+        lines = lines[:-1]
+    return "\n".join(lines)
+
+
 def _parse_json_object(raw_content: str) -> dict[str, str]:
     text = raw_content.strip()
     fence_match = CODE_FENCE_RE.match(text)
@@ -61,7 +80,14 @@ def _parse_json_object(raw_content: str) -> dict[str, str]:
     parsed = json.loads(text)
     if not isinstance(parsed, dict):
         raise ValueError("LLM response JSON must be an object mapping paths to code.")
-    return {str(k): str(v) for k, v in parsed.items()}
+    result: dict[str, str] = {}
+    for k, v in parsed.items():
+        val = str(v)
+        # Strip markdown fences from string values (file contents).
+        if isinstance(v, str):
+            val = _strip_code_fences(val)
+        result[str(k)] = val
+    return result
 
 
 class OpenAICompatibleLLMClient:
@@ -73,7 +99,7 @@ class OpenAICompatibleLLMClient:
         model: str = "gpt-4o-mini",
         base_url: str = "https://api.openai.com/v1",
         max_tokens: int = 8192,
-        timeout: float = 90.0,
+        timeout: float = 120.0,
         metrics_callback: Callable[..., None] | None = None,
     ) -> None:
         raw_key = (
@@ -119,11 +145,17 @@ class OpenAICompatibleLLMClient:
                 response: httpx.Response | None = None
                 max_attempts = 6
                 for attempt in range(max_attempts):
-                    response = client.post(
-                        f"{self._base_url}/chat/completions",
-                        headers=headers,
-                        json=payload,
-                    )
+                    try:
+                        response = client.post(
+                            f"{self._base_url}/chat/completions",
+                            headers=headers,
+                            json=payload,
+                        )
+                    except (httpx.ReadTimeout, httpx.ConnectTimeout):
+                        if attempt < 1:
+                            time.sleep(3.0)
+                            continue
+                        raise
                     if response.status_code in {429, 502, 503} and attempt < max_attempts - 1:
                         wait_s = _retry_wait_seconds(dict(response.headers), attempt, response.status_code)
                         time.sleep(wait_s)
