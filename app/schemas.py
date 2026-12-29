@@ -43,6 +43,7 @@ class DiffReport(BaseModel):
     judge_approved: bool = False
     judge_score: float = 0.0
     judge_feedback: list[str] = Field(default_factory=list)
+    judge_checks: list[dict[str, object]] = Field(default_factory=list)
     sandbox_executed: bool = False
     sandbox_passed: bool | None = None
     sandbox_output: str | None = None

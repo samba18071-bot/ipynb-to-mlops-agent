@@ -746,6 +746,33 @@
       font-variant-numeric: tabular-nums;
     }
     pre.code { margin: 0; padding: 10px 14px; white-space: pre; color: #dfe8ff; flex: 1; }
+    .tok-kw { color: #9db8ff; font-weight: 600; }
+    .tok-str { color: #7ee7b8; }
+    .tok-cmt { color: #5f729f; font-style: italic; }
+    .tok-num { color: #f6c967; }
+    .tok-dec { color: #c89bff; }
+    .tok-key { color: #7bc4ff; }
+    .judge-grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fill, minmax(240px, 1fr));
+      gap: 8px;
+      margin-top: 10px;
+    }
+    .judge-item {
+      display: flex;
+      align-items: flex-start;
+      gap: 8px;
+      padding: 8px 10px;
+      border-radius: var(--radius-sm);
+      border: 1px solid var(--border);
+      background: var(--bg);
+      font-size: 12px;
+    }
+    .judge-item.pass { border-color: rgba(45, 212, 160, 0.35); }
+    .judge-item.fail { border-color: rgba(255, 107, 122, 0.55); }
+    .judge-item strong { display: block; font-size: 12px; color: var(--text); }
+    .judge-item span { display: block; font-size: 11px; color: var(--muted); }
+    .job-row-actions { display: flex; justify-content: space-between; align-items: center; gap: 8px; margin-top: 4px; }
     .warn-list { margin: 8px 0 0; padding-left: 18px; font-size: 12.5px; color: var(--warn); }
 
     /* Step 4 CI/CD Track */
@@ -1109,6 +1136,14 @@
 
       <div class="score-grid" id="checklistGrid"></div>
 
+      <div class="card" id="judgeDetailsCard" style="display:none;">
+        <div style="display:flex;justify-content:space-between;align-items:center;gap:10px;">
+          <h3 style="margin:0;">14-Check Judge Breakdown</h3>
+          <button type="button" class="btn sm" id="toggleJudgeChecksBtn">Hide Checks</button>
+        </div>
+        <div class="judge-grid" id="judgeChecksGrid"></div>
+      </div>
+
       <div class="card" id="warningsCard" style="display:none;border-color:rgba(245,185,66,0.4);">
         <h3 style="color:var(--warn);">Warnings & Advisories</h3>
         <ul class="warn-list" id="warningsList" style="margin-top:0;"></ul>
@@ -1279,6 +1314,7 @@
       <label class="field">Or Sign In with Existing API Key <input type="password" id="loginKey" placeholder="mlops_..." autocomplete="off" /></label>
       <div class="err-box" id="authError"></div>
       <div style="display:flex;gap:8px;margin-top:12px;justify-content:flex-end;">
+        <button type="button" class="btn danger" id="logoutBtn" style="margin-right:auto;display:none;">Sign Out</button>
         <button type="button" class="btn" id="authCancelBtn">Close</button>
         <button type="button" class="btn primary" id="loginBtn">Sign In</button>
       </div>
@@ -1288,8 +1324,8 @@
   <!-- LLM Modal -->
   <div class="modal-backdrop" id="llmModal">
     <div class="card modal">
-      <h3>Configure LLM (BYOK · In-Memory)</h3>
-      <p class="muted" style="margin-top:0;">Bring your own OpenAI-compatible key (Groq, OpenAI, Azure OpenAI, or local Ollama). Kept strictly in memory for your workspace only.</p>
+      <h3>Configure LLM (BYOK)</h3>
+      <p class="muted" id="llmVaultHint" style="margin-top:0;">Bring your own OpenAI-compatible key (Groq, OpenAI, Azure OpenAI, or local Ollama).</p>
       <label class="field">Base URL <input type="text" id="llmBaseUrl" value="https://api.groq.com/openai/v1" /></label>
       <label class="field">Model <input type="text" id="llmModel" value="openai/gpt-oss-120b" /></label>
       <label class="field">API Key <input type="password" id="llmKey" placeholder="gsk_... or sk-... or ollama" autocomplete="off" /></label>
@@ -1306,7 +1342,7 @@
   <div class="modal-backdrop" id="ghModal">
     <div class="card modal">
       <h3>Connect GitHub for CI/CD</h3>
-      <p class="muted" style="margin-top:0;">Token is verified live and kept strictly in memory (never written to DB, logs, or generated code). Fine-grained PAT needs <strong>Contents</strong>, <strong>Pull requests</strong>, and <strong>Workflows</strong> (Read & write).</p>
+      <p class="muted" id="ghVaultHint" style="margin-top:0;">Token is verified live and never written to logs or generated code. Fine-grained PAT needs <strong>Contents</strong>, <strong>Pull requests</strong>, and <strong>Workflows</strong> (Read & write).</p>
       <label class="field">Repository (owner/repo) <input type="text" id="ghRepo" placeholder="samba18071-bot/mlops-generated-service" /></label>
       <label class="field">Base Branch <input type="text" id="ghBranch" value="main" /></label>
       <label class="field">GitHub Fine-Grained PAT <input type="password" id="ghToken" placeholder="github_pat_..." autocomplete="off" /></label>
@@ -1560,8 +1596,16 @@
         const db = appConfig.db_backend || "sqlite";
         const st = appConfig.storage_backend || "local";
         const q = appConfig.queue_backend || "thread";
-        modeChip.textContent = "DB: " + db + " · Storage: " + st + " · Queue: " + q;
+        const sec = appConfig.secrets_mode === "encrypted_db" ? "encrypted" : "memory";
+        modeChip.textContent = "DB: " + db + " · Storage: " + st + " · Queue: " + q + " · Vault: " + sec;
       }
+      const vaultText = appConfig.secrets_mode === "encrypted_db"
+        ? "Encrypted at rest (Fernet) in the workspace database so it survives restarts."
+        : "Kept strictly in memory for your workspace only.";
+      const llmHint = document.getElementById("llmVaultHint");
+      if (llmHint) llmHint.textContent = "Bring your own OpenAI-compatible key (Groq, OpenAI, Azure OpenAI, or Ollama). " + vaultText;
+      const ghHint = document.getElementById("ghVaultHint");
+      if (ghHint) ghHint.textContent = "Token is verified live and never written to logs or generated code. " + vaultText;
     }
 
     function openDrawer() {
@@ -1677,7 +1721,13 @@
       const grid = document.getElementById("checklistGrid");
       grid.textContent = "";
       const dr = data.diff_report;
-      if (!dr) return;
+      const judgeCard = document.getElementById("judgeDetailsCard");
+      const judgeGrid = document.getElementById("judgeChecksGrid");
+      judgeGrid.textContent = "";
+      if (!dr) {
+        judgeCard.style.display = "none";
+        return;
+      }
 
       const cards = [
         { k: "AST & Security Lint", v: dr.validation_passed ? "PASS" : "FAIL", cls: dr.validation_passed ? "pass" : "fail" },
@@ -1694,6 +1744,80 @@
         if (item.gauge !== undefined) c.appendChild(makeJudgeGauge(item.gauge));
         grid.appendChild(c);
       });
+
+      const checks = dr.judge_checks || [];
+      if (checks.length) {
+        judgeCard.style.display = "block";
+        checks.forEach((chk) => {
+          const item = el("div", "judge-item " + (chk.passed ? "pass" : "fail"));
+          const ic = svgIcon(chk.passed ? "check" : "x", 14);
+          ic.style.color = chk.passed ? "var(--ok)" : "var(--err)";
+          ic.style.flexShrink = "0";
+          ic.style.marginTop = "2px";
+          const txt = el("div");
+          txt.appendChild(el("strong", "", String(chk.id) + ". " + chk.name));
+          if (chk.detail) txt.appendChild(el("span", "", chk.detail));
+          item.appendChild(ic);
+          item.appendChild(txt);
+          judgeGrid.appendChild(item);
+        });
+      } else {
+        judgeCard.style.display = "none";
+      }
+    }
+
+    function appendHighlightedLine(container, line, lang) {
+      if (lang === "plain") {
+        container.appendChild(document.createTextNode(line));
+        return;
+      }
+      const patterns = {
+        py: /(#.*$|"""[\s\S]*?"""|'''[\s\S]*?'''|"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|@[A-Za-z_][A-Za-z0-9_.]*|\b(?:def|class|import|from|return|async|await|if|elif|else|for|while|with|as|try|except|finally|raise|pass|True|False|None|and|or|not|in|is|lambda|yield|break|continue)\b|\b\d+(?:\.\d+)?\b)/g,
+        yml: /(#.*$|"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|^[ \t-]*[A-Za-z0-9_.-]+(?=:)|\b(?:true|false|null)\b|\b\d+(?:\.\d+)?\b)/gm,
+        dkr: /(#.*$|"(?:\\.|[^"\\])*"|^(?:FROM|AS|WORKDIR|ENV|ARG|COPY|ADD|RUN|USER|EXPOSE|HEALTHCHECK|CMD|ENTRYPOINT|LABEL|VOLUME)\b)/g,
+        json: /("(?:\\.|[^"\\])*"(?=\s*:)|"(?:\\.|[^"\\])*"|\b(?:true|false|null)\b|-?\b\d+(?:\.\d+)?\b)/g,
+      };
+      const re = patterns[lang];
+      if (!re) {
+        container.appendChild(document.createTextNode(line));
+        return;
+      }
+      let last = 0;
+      let m;
+      re.lastIndex = 0;
+      while ((m = re.exec(line)) !== null) {
+        if (m.index > last) container.appendChild(document.createTextNode(line.slice(last, m.index)));
+        const tok = m[0];
+        let cls = "";
+        if (tok.startsWith("#")) cls = "tok-cmt";
+        else if (tok.startsWith("@")) cls = "tok-dec";
+        else if (tok.startsWith('"') || tok.startsWith("'")) {
+          cls = (lang === "json" && /^\s*:/.test(line.slice(m.index + tok.length))) ? "tok-key" : "tok-str";
+        } else if (/^-?\d/.test(tok)) cls = "tok-num";
+        else if (lang === "yml" && /^\s*:/.test(line.slice(m.index + tok.length))) cls = "tok-key";
+        else cls = "tok-kw";
+        container.appendChild(el("span", cls, tok));
+        last = re.lastIndex;
+        if (m.index === re.lastIndex) re.lastIndex += 1;
+      }
+      if (last < line.length) container.appendChild(document.createTextNode(line.slice(last)));
+    }
+
+    function renderHighlightedCode(container, path, content) {
+      container.textContent = "";
+      const lower = path.toLowerCase();
+      const lang = lower.endsWith(".py") ? "py"
+        : (lower.endsWith(".yml") || lower.endsWith(".yaml")) ? "yml"
+        : lower.endsWith("dockerfile") ? "dkr"
+        : lower.endsWith(".json") ? "json"
+        : "plain";
+      const lines = content.split("\n");
+      const frag = document.createDocumentFragment();
+      lines.forEach((line, idx) => {
+        appendHighlightedLine(frag, line, lang);
+        if (idx < lines.length - 1) frag.appendChild(document.createTextNode("\n"));
+      });
+      container.appendChild(frag);
     }
 
     function extLabel(path) {
@@ -1748,7 +1872,11 @@
       document.getElementById("copyCodeBtn").disabled = Boolean(data.is_binary);
       document.getElementById("downloadFileBtn").disabled = Boolean(data.is_binary);
       document.getElementById("lineNums").textContent = lines.map((_, idx) => String(idx + 1)).join("\n");
-      document.getElementById("codePreview").textContent = data.content;
+      if (data.is_binary) {
+        document.getElementById("codePreview").textContent = data.content;
+      } else {
+        renderHighlightedCode(document.getElementById("codePreview"), path, data.content);
+      }
     }
 
     function renderReleaseStep(data) {
@@ -2094,7 +2222,35 @@
         top.appendChild(el("span", "badge " + job.status, BADGE_MAP[job.status] || job.status));
         card.appendChild(top);
         const sub = job.notebook_name + (job.judge_score !== null ? " · judge " + Math.round(job.judge_score * 100) + "%" : "");
-        card.appendChild(el("div", "job-sub", sub));
+        const rowAct = el("div", "job-row-actions");
+        rowAct.appendChild(el("div", "job-sub", sub));
+        const delBtn = el("button", "btn sm danger", "Delete");
+        delBtn.type = "button";
+        delBtn.style.minHeight = "24px";
+        delBtn.style.padding = "0 8px";
+        delBtn.style.fontSize = "10.5px";
+        let armed = false;
+        delBtn.addEventListener("click", async (ev) => {
+          ev.stopPropagation();
+          if (!armed) {
+            armed = true;
+            delBtn.textContent = "Confirm?";
+            setTimeout(() => { if (armed) { armed = false; delBtn.textContent = "Delete"; } }, 3000);
+            return;
+          }
+          const dres = await fetch("/api/v1/pipeline/jobs/" + encodeURIComponent(job.job_id), { method: "DELETE" });
+          if (dres.ok) {
+            if (activeJobId === job.job_id) {
+              activeJobId = null; activeJobData = null; maxUnlockedStep = 1; goToStep(1);
+            }
+            showToast("Deleted job " + job.job_id, "ok");
+            refreshJobs();
+          } else {
+            showToast("Failed to delete job", "warn");
+          }
+        });
+        rowAct.appendChild(delBtn);
+        card.appendChild(rowAct);
         card.addEventListener("click", () => selectJob(job.job_id, true));
         list.appendChild(card);
 
@@ -2114,6 +2270,8 @@
     function openAuthModal() {
       document.getElementById("authError").textContent = "";
       document.getElementById("newKeyBox").style.display = "none";
+      document.getElementById("logoutBtn").style.display =
+        (appConfig.auth_mode === "required" && appConfig.authenticated) ? "inline-flex" : "none";
       document.getElementById("authModal").classList.add("open");
     }
     function openLlmModal() {
@@ -2218,6 +2376,12 @@
       document.getElementById(id).addEventListener("click", triggerDownload);
     });
     document.getElementById("fileSearch").addEventListener("input", renderFileList);
+    document.getElementById("toggleJudgeChecksBtn").addEventListener("click", (e) => {
+      const g = document.getElementById("judgeChecksGrid");
+      const hidden = g.style.display === "none";
+      g.style.display = hidden ? "grid" : "none";
+      e.target.textContent = hidden ? "Hide Checks" : "Show Checks";
+    });
     document.getElementById("toggleMermaidBtn").addEventListener("click", (e) => {
       const box = document.getElementById("mermaidBox");
       const open = box.style.display === "block";
@@ -2284,6 +2448,15 @@
     });
 
     /* Auth / LLM / GitHub Modals */
+    document.getElementById("logoutBtn").addEventListener("click", async () => {
+      await fetch("/api/v1/auth/logout", { method: "POST" });
+      activeJobId = null; activeJobData = null; jobsCache = []; maxUnlockedStep = 1;
+      document.getElementById("authModal").classList.remove("open");
+      goToStep(1);
+      await loadConfigAndGraph();
+      await refreshJobs();
+      showToast("Signed out", "");
+    });
     document.getElementById("authCancelBtn").addEventListener("click", () => document.getElementById("authModal").classList.remove("open"));
     document.getElementById("regBtn").addEventListener("click", async () => {
       const err = document.getElementById("authError"); err.textContent = "";

@@ -1,5 +1,6 @@
 import json
 import re
+import shutil
 import zipfile
 from pathlib import Path
 from typing import Any
@@ -23,6 +24,15 @@ def _safe_job_dir(workspaces_dir: Path, job_id: str) -> Path:
     if job_dir.parent != root_resolved:
         raise ValueError(f"Unsafe job directory resolution for job_id: {job_id!r}")
     return job_dir
+
+
+def delete_workspace(workspaces_dir: Path, job_id: str) -> bool:
+    """Safely remove a validated job workspace directory if it exists."""
+    job_dir = _safe_job_dir(workspaces_dir, job_id)
+    if not job_dir.exists():
+        return False
+    shutil.rmtree(job_dir)
+    return True
 
 
 def _safe_target_path(root: Path, rel_path: str) -> Path:

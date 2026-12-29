@@ -1,6 +1,7 @@
 import importlib
 import json
 import sqlite3
+import tempfile
 import threading
 from datetime import datetime, timezone
 from pathlib import Path
@@ -107,6 +108,18 @@ class JobStore:
                 )
                 """,
             )
+            self._exec(
+                conn,
+                """
+                CREATE TABLE IF NOT EXISTS tenant_secrets (
+                    tenant_id TEXT NOT NULL,
+                    kind TEXT NOT NULL,
+                    ciphertext TEXT NOT NULL,
+                    updated_at TEXT NOT NULL,
+                    PRIMARY KEY (tenant_id, kind)
+                )
+                """,
+            )
             if not self._is_postgres:
                 existing_cols = {
                     row["name"] for row in self._fetchall(conn, "PRAGMA table_info(jobs)")
@@ -134,6 +147,69 @@ class JobStore:
             return True
         except Exception:
             return False
+
+    def export_sqlite_bytes(self) -> bytes | None:
+        """Create an atomic consistent SQLite snapshot using the SQLite backup API."""
+        if self._is_postgres or not self._db_path.is_file():
+            return None
+        tmp_path: Path | None = None
+        with self._lock:
+            try:
+                with tempfile.NamedTemporaryFile(suffix=".db", delete=False) as tf:
+                    tmp_path = Path(tf.name)
+                src = sqlite3.connect(str(self._db_path), timeout=30.0)
+                dst = sqlite3.connect(str(tmp_path), timeout=30.0)
+                try:
+                    src.backup(dst)
+                finally:
+                    dst.close()
+                    src.close()
+                return tmp_path.read_bytes()
+            finally:
+                if tmp_path is not None and tmp_path.exists():
+                    tmp_path.unlink()
+
+    def set_tenant_secret(self, tenant_id: str, kind: str, ciphertext: str) -> None:
+        now = _utc_now()
+        p = self._ph
+        with self._lock, self._connect() as conn:
+            self._exec(
+                conn,
+                f"INSERT INTO tenant_secrets (tenant_id, kind, ciphertext, updated_at) "
+                f"VALUES ({p}, {p}, {p}, {p}) "
+                f"ON CONFLICT (tenant_id, kind) DO UPDATE SET ciphertext = EXCLUDED.ciphertext, updated_at = EXCLUDED.updated_at",
+                (tenant_id, kind, ciphertext, now),
+            )
+            conn.commit()
+
+    def get_tenant_secret(self, tenant_id: str, kind: str) -> str | None:
+        p = self._ph
+        with self._lock, self._connect() as conn:
+            row = self._fetchone(
+                conn,
+                f"SELECT ciphertext FROM tenant_secrets WHERE tenant_id = {p} AND kind = {p}",
+                (tenant_id, kind),
+            )
+        return str(row["ciphertext"]) if row else None
+
+    def delete_tenant_secret(self, tenant_id: str, kind: str) -> None:
+        p = self._ph
+        with self._lock, self._connect() as conn:
+            self._exec(
+                conn,
+                f"DELETE FROM tenant_secrets WHERE tenant_id = {p} AND kind = {p}",
+                (tenant_id, kind),
+            )
+            conn.commit()
+
+    def delete_job(self, job_id: str) -> bool:
+        validate_job_id(job_id)
+        p = self._ph
+        with self._lock, self._connect() as conn:
+            cur = self._exec(conn, f"DELETE FROM jobs WHERE job_id = {p}", (job_id,))
+            deleted = (cur.rowcount or 0) > 0
+            conn.commit()
+        return deleted
 
     def create_api_key(
         self,

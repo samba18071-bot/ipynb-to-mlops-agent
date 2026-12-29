@@ -37,6 +37,7 @@ class Settings(BaseSettings):
     auth_mode: str = "optional"  # "optional" (local dev) | "required" (cloud multi-user)
     allow_self_signup: bool = True
     admin_api_key: SecretStr | None = None
+    secrets_encryption_key: SecretStr | None = None
     rate_limit_per_min: int = 60
     upload_rate_limit_per_min: int = 10
 

@@ -1329,3 +1329,127 @@ def test_download_falls_back_to_object_store(tmp_path: Path) -> None:
             assert dl.content == zip_bytes
     finally:
         app.dependency_overrides.clear()
+
+
+def test_encrypted_vault_persistence_judge_checks_and_delete(tmp_path: Path) -> None:
+    import sqlite3
+    from app.main import _vault, get_object_store
+    from src.packaging.object_store import LocalObjectStore
+
+    class _RemoteLikeStore(LocalObjectStore):
+        @property
+        def backend_name(self) -> str:
+            return "azure"
+
+    test_settings = Settings(
+        workspaces_dir=tmp_path / "workspaces",
+        jobs_db_path=tmp_path / "workspaces" / "jobs.db",
+        auth_mode="required",
+        allow_self_signup=True,
+        llm_api_key="",
+        secrets_encryption_key="test-passphrase-for-fernet-vault",
+    )
+    obj = _RemoteLikeStore(tmp_path / "remote_obj")
+    app.dependency_overrides[get_settings] = lambda: test_settings
+    app.dependency_overrides[get_llm_dependency] = lambda: MockLLMClient()
+    app.dependency_overrides[get_object_store] = lambda: obj
+
+    try:
+        with TestClient(app) as client:
+            reg_a = client.post("/api/v1/auth/register", json={"display_name": "alice"}).json()
+            reg_b = client.post("/api/v1/auth/register", json={"display_name": "bob"}).json()
+            hdr_a = {"X-API-Key": reg_a["api_key"]}
+            hdr_b = {"X-API-Key": reg_b["api_key"]}
+
+            raw_secret = "mock_byok_value_not_plaintext_12345"
+            c_resp = client.post(
+                "/api/v1/auth/llm/connect",
+                headers=hdr_a,
+                json={"base_url": "https://api.example.com/v1", "model": "demo-m", "api_key": raw_secret},
+            )
+            assert c_resp.status_code == 200
+
+            # Verify DB stores ciphertext only (never raw secret)
+            conn = sqlite3.connect(str(test_settings.jobs_db_path))
+            rows = conn.execute("SELECT ciphertext FROM tenant_secrets").fetchall()
+            conn.close()
+            assert len(rows) == 1
+            assert raw_secret not in rows[0][0]
+
+            # Simulate container restart wiping in-memory vault cache
+            _vault.reset()
+            cfg_a = client.get("/api/v1/pipeline/config", headers=hdr_a).json()
+            assert cfg_a["secrets_mode"] == "encrypted_db"
+            assert cfg_a["llm_configured"] is True
+            assert cfg_a["llm_source"] == "byok"
+            assert cfg_a["llm_model"] == "demo-m"
+
+            # Verify snapshot exists and is a valid SQLite file
+            snap = obj.get_bytes("system/jobs.db")
+            assert snap is not None and snap.startswith(b"SQLite format 3\x00")
+
+            # Upload job & verify all 14 structured judge checks are emitted
+            with SAMPLE_NB_PATH.open("rb") as f:
+                up = client.post(
+                    "/api/v1/pipeline/upload?sync=true",
+                    headers=hdr_a,
+                    files={"file": ("sample_notebook.ipynb", f, "application/x-ipynb+json")},
+                )
+            assert up.status_code == 200
+            body = up.json()
+            job_id = body["job_id"]
+            checks = body["diff_report"]["judge_checks"]
+            assert len(checks) == 14
+            assert all(c["passed"] is True for c in checks)
+
+            # Cross-tenant delete blocked with 403
+            assert client.delete(f"/api/v1/pipeline/jobs/{job_id}", headers=hdr_b).status_code == 403
+
+            # Owner delete succeeds and cleans up workspace + DB
+            del_resp = client.delete(f"/api/v1/pipeline/jobs/{job_id}", headers=hdr_a)
+            assert del_resp.status_code == 200
+            assert del_resp.json() == {"deleted": True, "job_id": job_id}
+            assert not (test_settings.workspaces_dir / job_id).exists()
+            assert client.get(f"/api/v1/pipeline/jobs/{job_id}", headers=hdr_a).status_code == 404
+
+            # Disconnect removes encrypted secret from DB as well
+            client.post("/api/v1/auth/llm/disconnect", headers=hdr_a)
+            _vault.reset()
+            assert client.get("/api/v1/pipeline/config", headers=hdr_a).json()["llm_configured"] is False
+    finally:
+        app.dependency_overrides.clear()
+
+
+def test_atomic_sqlite_export_and_ci_snapshot(tmp_path: Path) -> None:
+    from app.main import _snapshot_sqlite_to_object_store
+    from src.packaging.job_store import JobStore
+    from src.packaging.object_store import LocalObjectStore
+
+    class _RemoteLikeStore(LocalObjectStore):
+        @property
+        def backend_name(self) -> str:
+            return "azure"
+
+    store = JobStore(tmp_path / "jobs.db")
+    obj = _RemoteLikeStore(tmp_path / "remote")
+    store.create_job("snap1", "nb.ipynb", status="queued", owner_id="u1")
+    store.update_ci_state(
+        job_id="snap1",
+        status="awaiting_ci",
+        current_stage="ci_cd",
+        ci_status="pending",
+        pr_number=3,
+        append_log="ci_cd: waiting",
+    )
+    _snapshot_sqlite_to_object_store(store, obj)
+    raw = obj.get_bytes("system/jobs.db")
+    assert raw is not None and raw.startswith(b"SQLite format 3\x00")
+
+    # Restore into a fresh DB path and confirm CI state survived
+    restored_path = tmp_path / "restored.db"
+    restored_path.write_bytes(raw)
+    restored_store = JobStore(restored_path)
+    rec = restored_store.get_job("snap1")
+    assert rec is not None
+    assert rec["status"] == "awaiting_ci"
+    assert rec["pr_number"] == 3

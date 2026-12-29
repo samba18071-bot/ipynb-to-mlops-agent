@@ -67,6 +67,7 @@ from src.packaging.job_store import JobStore
 from src.packaging.object_store import ObjectStore, build_object_store
 from src.packaging.workspace import (
     create_workspace_zip,
+    delete_workspace,
     load_job_state,
     read_workspace_file,
     validate_job_id,
@@ -138,13 +139,14 @@ def get_object_store(settings: Settings = Depends(get_settings)) -> ObjectStore:
         return obj
 
 
-def _snapshot_sqlite_to_object_store(store: JobStore, obj_store: ObjectStore) -> None:
-    if store.backend_name == "sqlite" and obj_store.backend_name != "local":
+def _snapshot_sqlite_to_object_store(store: JobStore, obj_store: ObjectStore | None) -> None:
+    if obj_store is not None and store.backend_name == "sqlite" and obj_store.backend_name != "local":
         try:
-            if store._db_path.is_file():
+            payload = store.export_sqlite_bytes()
+            if payload:
                 obj_store.put_bytes(
                     "system/jobs.db",
-                    store._db_path.read_bytes(),
+                    payload,
                     content_type="application/x-sqlite3",
                 )
         except Exception as exc:
@@ -304,11 +306,12 @@ def _resolve_llm_client(
     principal: TenantPrincipal,
     settings: Settings,
     fallback_client: LLMClient,
+    store: JobStore | None = None,
 ) -> LLMClient:
     # Preserve test dependency overrides (e.g. MockLLMClient)
     if not isinstance(fallback_client, OpenAICompatibleLLMClient):
         return fallback_client
-    byok = _vault.get_llm(principal.tenant_id)
+    byok = _vault.get_llm(principal.tenant_id, store=store, enc_key=settings.secrets_encryption_key)
     if byok is not None:
         return OpenAICompatibleLLMClient(
             api_key=byok["api_key"],
@@ -322,9 +325,10 @@ def _resolve_llm_client(
 def _resolve_github_config(
     principal: TenantPrincipal,
     settings: Settings,
+    store: JobStore | None = None,
 ) -> tuple[SecretStr | None, str | None, str, str | None, str | None]:
     """Return (token, repo, base_branch, login, source) preferring per-tenant BYOK over .env."""
-    gh = _vault.get_github(principal.tenant_id)
+    gh = _vault.get_github(principal.tenant_id, store=store, enc_key=settings.secrets_encryption_key)
     if gh is not None:
         return gh["token"], gh["repo"], gh["base_branch"], gh.get("login"), "ui"
     if principal.is_admin and _has_secret(settings.github_token) and settings.github_repo:
@@ -420,6 +424,7 @@ def _run_pipeline_job(
         logs = list(merged_state.get("stage_logs", []))
         logs.append(f"error: {safe_msg}")
         store.fail_job(job_id, safe_msg, stage_logs=logs)
+        _snapshot_sqlite_to_object_store(store, obj_store)
         _metrics.record_job_status("failed")
         log_json_event("job_failed", job_id=job_id, error=safe_msg)
         raise
@@ -432,6 +437,7 @@ def _poll_ci_until_done(
     branch_name: str,
     head_sha: str | None,
     store: JobStore,
+    obj_store: ObjectStore | None = None,
     max_polls: int = 60,
     interval_seconds: float = 10.0,
 ) -> None:
@@ -455,6 +461,7 @@ def _poll_ci_until_done(
                 ci_summary=res.summary,
                 ci_run_url=res.run_url,
             )
+            _snapshot_sqlite_to_object_store(store, obj_store)
             continue
         if res.ci_status == "passed":
             store.update_ci_state(
@@ -466,6 +473,7 @@ def _poll_ci_until_done(
                 ci_run_url=res.run_url,
                 append_log="ci_cd: all GitHub Actions checks passed — download and merge unlocked",
             )
+            _snapshot_sqlite_to_object_store(store, obj_store)
             return
         if res.ci_status == "failed":
             store.update_ci_state(
@@ -477,6 +485,7 @@ def _poll_ci_until_done(
                 ci_run_url=res.run_url,
                 append_log="ci_cd: GitHub Actions check failed — completion blocked until resolved",
             )
+            _snapshot_sqlite_to_object_store(store, obj_store)
             return
 
 
@@ -487,6 +496,7 @@ def _poll_main_deploy_until_done(
     base_branch: str,
     merge_sha: str | None,
     store: JobStore,
+    obj_store: ObjectStore | None = None,
     max_polls: int = 90,
     interval_seconds: float = 10.0,
 ) -> None:
@@ -512,6 +522,7 @@ def _poll_main_deploy_until_done(
                 ci_summary=res.summary,
                 ci_run_url=res.run_url,
             )
+            _snapshot_sqlite_to_object_store(store, obj_store)
             continue
         if res.ci_status == "passed":
             store.update_ci_state(
@@ -524,6 +535,7 @@ def _poll_main_deploy_until_done(
                 ci_gate_active=False,
                 append_log="deploy: main workflow (test -> build-and-push -> deploy) succeeded",
             )
+            _snapshot_sqlite_to_object_store(store, obj_store)
             _metrics.record_job_status("deployed")
             return
         if res.ci_status == "failed":
@@ -536,6 +548,7 @@ def _poll_main_deploy_until_done(
                 ci_run_url=res.run_url,
                 append_log="deploy: main workflow failed during build-and-push or deploy",
             )
+            _snapshot_sqlite_to_object_store(store, obj_store)
             _metrics.record_job_status("deploy_failed")
             return
 
@@ -568,6 +581,7 @@ def readiness(
         "db_backend": store.backend_name,
         "storage_backend": obj_store.backend_name,
         "queue_backend": "redis" if settings.redis_url else "thread",
+        "secrets_mode": "encrypted_db" if _has_secret(settings.secrets_encryption_key) else "memory",
     }
 
 
@@ -652,6 +666,9 @@ def auth_me(principal: TenantPrincipal = Depends(get_current_principal)) -> Auth
 def connect_tenant_llm(
     payload: LLMConnectRequest,
     principal: TenantPrincipal = Depends(get_current_principal),
+    settings: Settings = Depends(get_settings),
+    store: JobStore = Depends(get_job_store),
+    obj_store: ObjectStore = Depends(get_object_store),
 ) -> LLMConnectResponse:
     api_key = payload.api_key.strip()
     if not api_key:
@@ -666,7 +683,10 @@ def connect_tenant_llm(
         base_url=base_url,
         model=model,
         provider=payload.provider.strip() or "openai-compatible",
+        store=store,
+        enc_key=settings.secrets_encryption_key,
     )
+    _snapshot_sqlite_to_object_store(store, obj_store)
     return LLMConnectResponse(
         configured=True,
         provider=payload.provider.strip() or "openai-compatible",
@@ -678,19 +698,26 @@ def connect_tenant_llm(
 @app.post("/api/v1/auth/llm/disconnect")
 def disconnect_tenant_llm(
     principal: TenantPrincipal = Depends(get_current_principal),
+    settings: Settings = Depends(get_settings),
+    store: JobStore = Depends(get_job_store),
+    obj_store: ObjectStore = Depends(get_object_store),
 ) -> dict[str, bool]:
-    _vault.clear_llm(principal.tenant_id)
+    _vault.clear_llm(principal.tenant_id, store=store, enc_key=settings.secrets_encryption_key)
+    _snapshot_sqlite_to_object_store(store, obj_store)
     return {"configured": False}
 
 
 @app.get("/api/v1/pipeline/config")
 def pipeline_config(
     settings: Settings = Depends(get_settings),
+    store: JobStore = Depends(get_job_store),
     principal: TenantPrincipal | None = Depends(get_optional_principal),
 ) -> dict[str, Any]:
     """Expose non-secret UI capability flags scoped to the current tenant."""
     if principal is not None:
-        byok_llm = _vault.get_llm(principal.tenant_id)
+        byok_llm = _vault.get_llm(
+            principal.tenant_id, store=store, enc_key=settings.secrets_encryption_key
+        )
         if byok_llm is not None:
             llm_configured = True
             llm_model = byok_llm["model"]
@@ -711,7 +738,9 @@ def pipeline_config(
             llm_model = settings.llm_model
             llm_provider = settings.llm_provider
             llm_source = None
-        token, repo, base_branch, login, gh_source = _resolve_github_config(principal, settings)
+        token, repo, base_branch, login, gh_source = _resolve_github_config(
+            principal, settings, store=store
+        )
     else:
         llm_configured = _has_secret(settings.llm_api_key)
         llm_model = settings.llm_model
@@ -742,6 +771,7 @@ def pipeline_config(
         "db_backend": "postgres" if settings.database_url else "sqlite",
         "storage_backend": settings.storage_backend.lower(),
         "queue_backend": "redis" if settings.redis_url else "thread",
+        "secrets_mode": "encrypted_db" if _has_secret(settings.secrets_encryption_key) else "memory",
     }
 
 
@@ -749,6 +779,9 @@ def pipeline_config(
 def connect_github(
     payload: GitHubConnectRequest,
     principal: TenantPrincipal = Depends(get_current_principal),
+    settings: Settings = Depends(get_settings),
+    store: JobStore = Depends(get_job_store),
+    obj_store: ObjectStore = Depends(get_object_store),
 ) -> GitHubConnectResponse:
     token_str = payload.github_token.strip()
     if not token_str:
@@ -781,7 +814,10 @@ def connect_github(
         repo=info.repo,
         base_branch=info.base_branch,
         login=info.login,
+        store=store,
+        enc_key=settings.secrets_encryption_key,
     )
+    _snapshot_sqlite_to_object_store(store, obj_store)
     return GitHubConnectResponse(
         connected=True,
         repo=info.repo,
@@ -794,8 +830,12 @@ def connect_github(
 @app.post("/api/v1/pipeline/github/disconnect")
 def disconnect_github(
     principal: TenantPrincipal = Depends(get_current_principal),
+    settings: Settings = Depends(get_settings),
+    store: JobStore = Depends(get_job_store),
+    obj_store: ObjectStore = Depends(get_object_store),
 ) -> dict[str, bool]:
-    _vault.clear_github(principal.tenant_id)
+    _vault.clear_github(principal.tenant_id, store=store, enc_key=settings.secrets_encryption_key)
+    _snapshot_sqlite_to_object_store(store, obj_store)
     return {"connected": False}
 
 
@@ -846,7 +886,7 @@ async def upload_notebook(
             detail=f"Uploaded file exceeds limit of {settings.max_upload_bytes} bytes.",
         )
 
-    llm_client = _resolve_llm_client(principal, settings, fallback_llm)
+    llm_client = _resolve_llm_client(principal, settings, fallback_llm, store=store)
     if isinstance(llm_client, OpenAICompatibleLLMClient) and not llm_client.is_configured:
         raise HTTPException(
             status_code=503,
@@ -875,6 +915,7 @@ async def upload_notebook(
         status="queued",
         owner_id=principal.tenant_id,
     )
+    _snapshot_sqlite_to_object_store(store, obj_store)
     _metrics.record_upload(input_type)
 
     if sync:
@@ -911,7 +952,7 @@ async def upload_notebook(
             diff_report=final_state["diff_report"],
         )
 
-    if settings.redis_url and isinstance(fallback_llm, OpenAICompatibleLLMClient) and _vault.get_llm(principal.tenant_id) is None:
+    if settings.redis_url and isinstance(fallback_llm, OpenAICompatibleLLMClient) and _vault.get_llm(principal.tenant_id, store=store, enc_key=settings.secrets_encryption_key) is None:
         input_key = f"inputs/{job_id}/{Path(file.filename).name}"
         obj_store.put_bytes(input_key, raw_bytes)
         RedisJobQueue(settings.redis_url, queue_name=settings.redis_queue_name).enqueue(
@@ -1216,6 +1257,35 @@ def download_job_archive(
     )
 
 
+@app.delete("/api/v1/pipeline/jobs/{job_id}")
+def delete_job_endpoint(
+    job_id: str,
+    principal: TenantPrincipal = Depends(get_current_principal),
+    settings: Settings = Depends(get_settings),
+    store: JobStore = Depends(get_job_store),
+    obj_store: ObjectStore = Depends(get_object_store),
+) -> dict[str, Any]:
+    try:
+        validate_job_id(job_id)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    rec = store.get_job(job_id)
+    if rec is not None:
+        _assert_job_access(rec, principal)
+    elif not principal.is_admin:
+        raise HTTPException(status_code=404, detail=f"Job {job_id} not found")
+
+    deleted_db = store.delete_job(job_id)
+    deleted_ws = delete_workspace(settings.workspaces_dir, job_id)
+    if obj_store.backend_name != "local":
+        obj_store.delete(f"jobs/{job_id}/{job_id}.zip")
+    if not deleted_db and not deleted_ws:
+        raise HTTPException(status_code=404, detail=f"Job {job_id} not found")
+    _snapshot_sqlite_to_object_store(store, obj_store)
+    return {"deleted": True, "job_id": job_id}
+
+
 @app.post("/api/v1/pipeline/jobs/{job_id}/deploy", response_model=DeployResponse)
 def deploy_job_to_github(
     job_id: str,
@@ -1223,13 +1293,14 @@ def deploy_job_to_github(
     principal: TenantPrincipal = Depends(get_current_principal),
     settings: Settings = Depends(get_settings),
     store: JobStore = Depends(get_job_store),
+    obj_store: ObjectStore = Depends(get_object_store),
 ) -> DeployResponse:
     if not payload.confirm:
         raise HTTPException(
             status_code=400,
             detail="Deployment requires explicit confirmation (confirm=true).",
         )
-    token, repo, base_branch, _, _ = _resolve_github_config(principal, settings)
+    token, repo, base_branch, _, _ = _resolve_github_config(principal, settings, store=store)
     if not _has_secret(token) or not repo:
         raise HTTPException(
             status_code=400,
@@ -1298,6 +1369,7 @@ def deploy_job_to_github(
             ci_gate_active=True,
             append_log=f"ci_cd: opened PR #{result.pr_number}; waiting for GitHub Actions to pass",
         )
+        _snapshot_sqlite_to_object_store(store, obj_store)
         _get_executor(settings.max_worker_threads).submit(
             _poll_ci_until_done,
             job_id,
@@ -1306,6 +1378,7 @@ def deploy_job_to_github(
             result.branch_name,
             result.head_sha,
             store,
+            obj_store,
         )
         return DeployResponse(
             job_id=job_id,
@@ -1330,6 +1403,7 @@ def deploy_job_to_github(
         ci_gate_active=False,
         append_log=f"deploy: opened PR #{result.pr_number} on {repo}",
     )
+    _snapshot_sqlite_to_object_store(store, obj_store)
     return DeployResponse(
         job_id=job_id,
         status="pr_opened",
@@ -1348,6 +1422,7 @@ def refresh_ci_status(
     principal: TenantPrincipal = Depends(get_current_principal),
     settings: Settings = Depends(get_settings),
     store: JobStore = Depends(get_job_store),
+    obj_store: ObjectStore = Depends(get_object_store),
 ) -> CIStatusResponse:
     try:
         validate_job_id(job_id)
@@ -1367,7 +1442,7 @@ def refresh_ci_status(
             summary=rec.get("ci_summary", []),
         )
 
-    token, repo, _, _, _ = _resolve_github_config(principal, settings)
+    token, repo, _, _, _ = _resolve_github_config(principal, settings, store=store)
     if _has_secret(token) and repo and rec.get("ci_status") != "passed":
         assert token is not None
         try:
@@ -1393,6 +1468,7 @@ def refresh_ci_status(
                 ci_run_url=res.run_url,
                 append_log=log_line,
             )
+            _snapshot_sqlite_to_object_store(store, obj_store)
             rec = store.get_job(job_id) or rec
         except httpx.HTTPStatusError as exc:
             raise HTTPException(
@@ -1424,6 +1500,7 @@ def complete_ci_gated_job(
     principal: TenantPrincipal = Depends(get_current_principal),
     settings: Settings = Depends(get_settings),
     store: JobStore = Depends(get_job_store),
+    obj_store: ObjectStore = Depends(get_object_store),
 ) -> DeployResponse:
     if not payload.confirm:
         raise HTTPException(status_code=400, detail="Completion requires confirm=true.")
@@ -1446,7 +1523,7 @@ def complete_ci_gated_job(
     final_status = "completed"
     final_stage = "done"
     if payload.merge_pr:
-        token, repo, base_branch, _, _ = _resolve_github_config(principal, settings)
+        token, repo, base_branch, _, _ = _resolve_github_config(principal, settings, store=store)
         pr_number = rec.get("pr_number")
         if not _has_secret(token) or not repo or not pr_number:
             raise HTTPException(
@@ -1473,6 +1550,7 @@ def complete_ci_gated_job(
                 base_branch,
                 merge_sha,
                 store,
+                obj_store,
             )
         except httpx.HTTPStatusError as exc:
             raise HTTPException(
@@ -1493,6 +1571,7 @@ def complete_ci_gated_job(
         ci_gate_active=False,
         append_log=f"complete: {msg}",
     )
+    _snapshot_sqlite_to_object_store(store, obj_store)
     return DeployResponse(
         job_id=job_id,
         status=final_status,

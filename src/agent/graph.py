@@ -49,6 +49,7 @@ class PipelineState(TypedDict, total=False):
     judge_approved: bool
     judge_score: float
     judge_feedback: list[str]
+    judge_checks: list[dict[str, object]]
     sandbox_executed: bool
     sandbox_passed: bool | None
     sandbox_output: str | None
@@ -183,6 +184,7 @@ def build_pipeline_graph(llm_client: LLMClient | None = None):
             "judge_approved": verdict.approved,
             "judge_score": verdict.score,
             "judge_feedback": verdict.feedback,
+            "judge_checks": verdict.checks,
             "stage_logs": logs,
         }
 
@@ -252,6 +254,7 @@ def build_pipeline_graph(llm_client: LLMClient | None = None):
             judge_approved=judge_approved,
             judge_score=judge_score,
             judge_feedback=judge_feedback,
+            judge_checks=list(state.get("judge_checks", [])),
             sandbox_executed=sandbox_executed,
             sandbox_passed=sandbox_passed,
             sandbox_output=sandbox_output,

@@ -37,7 +37,8 @@ uvicorn app.main:app --reload --port 8000
 ## Production Persistence, Object Storage & Durable Workers
 
 - **Database (`DATABASE_URL`):** Supports **SQLite** by default locally and **PostgreSQL** (`postgresql://...`) via `requirements-prod.txt` (`psycopg[binary]`).
-- **Object Storage (`STORAGE_BACKEND`):** Supports `local`, **`azure`** (`AZURE_STORAGE_CONNECTION_STRING`, `AZURE_STORAGE_CONTAINER`), and **`s3`** (`S3_BUCKET`, `S3_REGION`, optional `S3_ENDPOINT_URL` for MinIO/R2). When running Azure Blob without Postgres, `jobs.db` snapshots are automatically restored on cold start and synced after mutations.
+- **Object Storage (`STORAGE_BACKEND`):** Supports `local`, **`azure`** (`AZURE_STORAGE_CONNECTION_STRING`, `AZURE_STORAGE_CONTAINER`), and **`s3`** (`S3_BUCKET`, `S3_REGION`, optional `S3_ENDPOINT_URL` for MinIO/R2). When running Azure Blob without Postgres, atomic `jobs.db` snapshots (`sqlite3.Connection.backup()`) are restored on cold start and synced after job, secret, and CI/CD state mutations.
+- **Encrypted BYOK Vault (`SECRETS_ENCRYPTION_KEY`):** Optional Fernet encryption (`cryptography`) persists per-tenant LLM/GitHub keys encrypted at rest in `tenant_secrets` (SQLite/Postgres) so credentials survive container restarts and share across replicas. Leave blank for memory-only mode.
 - **Distributed Queue (`REDIS_URL`):** Enqueues uploads to Redis and processes them via `python -m src.worker` (scales horizontally across worker replicas).
 - **Full production stack locally:**
   ```bash
@@ -73,6 +74,7 @@ pytest -v
 - `GET /api/v1/pipeline/jobs/{job_id}` — Job status, stage logs, warnings, judge/sandbox verdict, and file previews
 - `GET /api/v1/pipeline/jobs/{job_id}/events` — Server-Sent Events (`text/event-stream`) streaming live stage transitions
 - `GET /api/v1/pipeline/jobs/{job_id}/download` — Download packaged MLOps repo as `.zip`
+- `DELETE /api/v1/pipeline/jobs/{job_id}` — Delete a tenant-owned job, workspace, and Blob archive
 - `POST /api/v1/pipeline/jobs/{job_id}/deploy` — Push to a GitHub branch and open a PR (requires `confirm=true`, `GITHUB_TOKEN`, and `GITHUB_REPO`)
 
 ## Multi-Cloud CI/CD Targets (GitHub GHCR, Azure & AWS)

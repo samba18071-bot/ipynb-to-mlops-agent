@@ -27,6 +27,7 @@ class JudgeVerdict:
     approved: bool
     score: float
     feedback: list[str] = field(default_factory=list)
+    checks: list[dict[str, object]] = field(default_factory=list)
 
 
 def _safe_parse(code: str) -> ast.AST | None:
@@ -304,68 +305,87 @@ def _has_fragile_date_split(tree: ast.AST | None) -> bool:
 def judge_generated_project(ir: NotebookIR, files: dict[str, str]) -> JudgeVerdict:
     """Validate completeness, MLOps wiring, and security boundaries before packaging."""
     feedback: list[str] = []
+    checks: list[dict[str, object]] = []
     checks_total = 14
     checks_passed = 0
+
+    def _record(cid: int, name: str, ok: bool, detail: str = "") -> None:
+        nonlocal checks_passed
+        if ok:
+            checks_passed += 1
+        checks.append({"id": cid, "name": name, "passed": ok, "detail": detail})
 
     # 1. All required files present and non-empty
     missing = [
         p for p in REQUIRED_ALL_FILES if p not in files or not files[p].strip()
     ]
     if missing:
-        feedback.append(f"Missing or empty required artifacts: {', '.join(missing)}")
+        msg = f"Missing or empty required artifacts: {', '.join(missing)}"
+        feedback.append(msg)
+        _record(1, "Required Artifacts", False, msg)
     else:
-        checks_passed += 1
+        _record(1, "Required Artifacts", True, "All 9 core files present")
 
     # 2. FastAPI serving endpoints present (via AST)
     app_tree = _safe_parse(files.get("app/main.py", ""))
     if _has_route(app_tree, "get", "/health") and _has_route(app_tree, "post", "/predict"):
-        checks_passed += 1
+        _record(2, "FastAPI Routes", True, "GET /health and POST /predict found")
     else:
-        feedback.append("app/main.py must expose GET /health and POST /predict routes.")
+        msg = "app/main.py must expose GET /health and POST /predict routes."
+        feedback.append(msg)
+        _record(2, "FastAPI Routes", False, msg)
 
     # 3. MLflow experiment tracking imported in training (via AST)
     train_tree = _safe_parse(files.get("src/train.py", ""))
     if _imports_mlflow(train_tree):
-        checks_passed += 1
+        _record(3, "MLflow Tracking", True, "MLflow imported in src/train.py")
     else:
-        feedback.append("src/train.py must import and use MLflow experiment tracking.")
+        msg = "src/train.py must import and use MLflow experiment tracking."
+        feedback.append(msg)
+        _record(3, "MLflow Tracking", False, msg)
 
     # 4. Explicit Pydantic schemas in predict.py (via AST)
     predict_tree = _safe_parse(files.get("src/predict.py", ""))
     if _has_pydantic_model(predict_tree):
-        checks_passed += 1
+        _record(4, "Pydantic Schemas", True, "BaseModel schema defined")
     else:
-        feedback.append("src/predict.py must define explicit Pydantic BaseModel schemas.")
+        msg = "src/predict.py must define explicit Pydantic BaseModel schemas."
+        feedback.append(msg)
+        _record(4, "Pydantic Schemas", False, msg)
 
     # 5. Hardcoded notebook paths removed from generated Python code (via AST)
     leaked_paths = _find_leaked_paths(ir, files)
     if leaked_paths:
-        feedback.append(
-            f"Hardcoded notebook paths still present in generated Python files: {', '.join(leaked_paths)}"
-        )
+        msg = f"Hardcoded notebook paths still present in generated Python files: {', '.join(leaked_paths)}"
+        feedback.append(msg)
+        _record(5, "No Hardcoded Paths", False, msg)
     else:
-        checks_passed += 1
+        _record(5, "No Hardcoded Paths", True, "Zero leaked local/Colab paths")
 
     # 6. Multi-stage non-root Docker runtime
     docker_err = _check_dockerfile(files.get("Dockerfile", ""))
     if docker_err:
         feedback.append(docker_err)
+        _record(6, "Hardened Dockerfile", False, docker_err)
     else:
-        checks_passed += 1
+        _record(6, "Hardened Dockerfile", True, "Multi-stage non-root runtime")
 
     # 7. Valid GitHub Actions YAML with OIDC + production approval gate
     cicd_err = _check_cicd_yaml(files.get(".github/workflows/ci-cd.yml", ""))
     if cicd_err:
         feedback.append(cicd_err)
+        _record(7, "OIDC CI/CD YAML", False, cicd_err)
     else:
-        checks_passed += 1
+        _record(7, "OIDC CI/CD YAML", True, "Valid YAML with OIDC / GHCR gate")
 
     # 8. Smoke test file contains at least one pytest test function
     test_tree = _safe_parse(files.get("tests/test_smoke.py", ""))
     if _has_test_function(test_tree):
-        checks_passed += 1
+        _record(8, "Smoke Tests", True, "pytest test_* functions present")
     else:
-        feedback.append("tests/test_smoke.py must define at least one test_* function.")
+        msg = "tests/test_smoke.py must define at least one test_* function."
+        feedback.append(msg)
+        _record(8, "Smoke Tests", False, msg)
 
     # 9. requirements.txt covers serving stack and detected frameworks (parsed package names)
     installed_pkgs: set[str] = set()
@@ -381,9 +401,11 @@ def judge_generated_project(ir: NotebookIR, files: dict[str, str]) -> JudgeVerdi
         pkg for pkg in expected_pkgs if pkg.lower().replace("_", "-") not in installed_pkgs
     )
     if missing_pkgs:
-        feedback.append(f"requirements.txt missing packages: {', '.join(missing_pkgs)}")
+        msg = f"requirements.txt missing packages: {', '.join(missing_pkgs)}"
+        feedback.append(msg)
+        _record(9, "Dependencies Pinned", False, msg)
     else:
-        checks_passed += 1
+        _record(9, "Dependencies Pinned", True, "Core & ML packages declared")
 
     # 10. No import-time model loading in predict.py or app/main.py
     import_loads = [
@@ -392,12 +414,14 @@ def judge_generated_project(ir: NotebookIR, files: dict[str, str]) -> JudgeVerdi
         f"app/main.py: {h}" for h in _find_import_time_model_loads(app_tree)
     ]
     if import_loads:
-        feedback.append(
+        msg = (
             "Model artifacts must not be loaded at module import time (use FastAPI lifespan or lazy helper): "
             + ", ".join(import_loads)
         )
+        feedback.append(msg)
+        _record(10, "Lazy Model Load", False, msg)
     else:
-        checks_passed += 1
+        _record(10, "Lazy Model Load", True, "No top-level model deserialization")
 
     # 11. Pydantic v2 validators and modern XGBoost arguments
     modern_issues: list[str] = []
@@ -407,32 +431,35 @@ def judge_generated_project(ir: NotebookIR, files: dict[str, str]) -> JudgeVerdi
         modern_issues.append("src/train.py passes deprecated use_label_encoder to XGBClassifier")
     if modern_issues:
         feedback.extend(modern_issues)
+        _record(11, "Modern ML/Pydantic APIs", False, "; ".join(modern_issues))
     else:
-        checks_passed += 1
+        _record(11, "Modern ML/Pydantic APIs", True, "v2 validators & modern kwargs")
 
     # 12. Modern FastAPI lifespan instead of deprecated @app.on_event
     if _has_deprecated_on_event(app_tree):
-        feedback.append("app/main.py uses deprecated @app.on_event (use FastAPI lifespan).")
+        msg = "app/main.py uses deprecated @app.on_event (use FastAPI lifespan)."
+        feedback.append(msg)
+        _record(12, "FastAPI Lifespan", False, msg)
     else:
-        checks_passed += 1
+        _record(12, "FastAPI Lifespan", True, "No deprecated @app.on_event")
 
     # 13. No fit_transform() data leakage before train_test_split()
     data_tree = _safe_parse(files.get("src/data.py", ""))
     if _has_fit_transform_before_split(train_tree) or _has_fit_transform_before_split(data_tree):
-        feedback.append(
-            "Avoid calling .fit_transform() before train_test_split(); fit scalers inside a Pipeline after splitting."
-        )
+        msg = "Avoid calling .fit_transform() before train_test_split(); fit scalers inside a Pipeline after splitting."
+        feedback.append(msg)
+        _record(13, "Leakage Prevention", False, msg)
     else:
-        checks_passed += 1
+        _record(13, "Leakage Prevention", True, "No pre-split fit_transform()")
 
     # 14. Robust date parsing (avoid fragile .str.split('/'))
     if _has_fragile_date_split(data_tree) or _has_fragile_date_split(train_tree):
-        feedback.append(
-            "Avoid fragile .str.split('/') date parsing; use pd.to_datetime() to support ISO and slash formats."
-        )
+        msg = "Avoid fragile .str.split('/') date parsing; use pd.to_datetime() to support ISO and slash formats."
+        feedback.append(msg)
+        _record(14, "Date Parsing Safety", False, msg)
     else:
-        checks_passed += 1
+        _record(14, "Date Parsing Safety", True, "Robust datetime handling")
 
     score = round(checks_passed / checks_total, 2)
     approved = len(feedback) == 0
-    return JudgeVerdict(approved=approved, score=score, feedback=feedback)
+    return JudgeVerdict(approved=approved, score=score, feedback=feedback, checks=checks)
