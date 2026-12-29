@@ -1994,3 +1994,149 @@ def test_sync_cloud_config_to_github_sealed_box() -> None:
     assert captured_vars == {"GCP_PROJECT_ID": "my-proj", "GCP_REGION": "us-central1"}
     decrypted = SealedBox(priv).decrypt(base64.b64decode(captured_secrets["GCP_SERVICE_ACCOUNT"])).decode("utf-8")
     assert decrypted == "gh@my-proj.iam.gserviceaccount.com"
+
+
+def test_rbac_scoped_keys_and_audit_logs(tmp_path: Path) -> None:
+    test_settings = Settings(
+        workspaces_dir=tmp_path / "workspaces",
+        jobs_db_path=tmp_path / "workspaces" / "jobs.db",
+        auth_mode="required",
+        allow_self_signup=True,
+    )
+    app.dependency_overrides[get_settings] = lambda: test_settings
+    app.dependency_overrides[get_llm_dependency] = lambda: MockLLMClient()
+    try:
+        with TestClient(app) as client:
+            owner = client.post("/api/v1/auth/register", json={"display_name": "org-owner"}).json()
+            ho = {"X-API-Key": owner["api_key"]}
+            assert owner["role"] == "owner"
+
+            viewer = client.post("/api/v1/auth/keys", headers=ho, json={"display_name": "v1", "role": "viewer"}).json()
+            dev = client.post("/api/v1/auth/keys", headers=ho, json={"display_name": "d1", "role": "developer"}).json()
+            hv = {"X-API-Key": viewer["api_key"]}
+            hd = {"X-API-Key": dev["api_key"]}
+
+            # Viewer: read OK, mutations/audit/cloud/keys blocked (403)
+            assert client.get("/api/v1/pipeline/jobs", headers=hv).status_code == 200
+            assert client.get("/api/v1/monitoring/summary", headers=hv).status_code == 200
+            with SAMPLE_NB_PATH.open("rb") as f:
+                assert client.post("/api/v1/pipeline/upload?sync=true", headers=hv, files={"file": ("s.ipynb", f, "application/json")}).status_code == 403
+            assert client.get("/api/v1/audit/logs", headers=hv).status_code == 403
+            assert client.get("/api/v1/auth/keys", headers=hv).status_code == 403
+            assert client.post("/api/v1/cloud/accounts/aws", headers=hv, json={}).status_code == 403
+
+            # Developer: upload OK, cloud link & job delete blocked (403)
+            with SAMPLE_NB_PATH.open("rb") as f:
+                up = client.post("/api/v1/pipeline/upload?sync=true", headers=hd, files={"file": ("sample_notebook.ipynb", f, "application/x-ipynb+json")})
+            assert up.status_code == 200
+            job_id = up.json()["job_id"]
+            assert client.post("/api/v1/cloud/accounts/aws", headers=hd, json={}).status_code == 403
+            assert client.delete(f"/api/v1/pipeline/jobs/{job_id}", headers=hd).status_code == 403
+
+            # Owner: audit trail JSON & CSV + revoke viewer key
+            aud = client.get("/api/v1/audit/logs", headers=ho)
+            assert aud.status_code == 200
+            actions = {e["action"] for e in aud.json()["events"]}
+            assert {"auth.register", "auth.key_created", "job.upload"} <= actions
+            csv_resp = client.get("/api/v1/audit/logs?format=csv", headers=ho)
+            assert csv_resp.status_code == 200
+            assert "text/csv" in csv_resp.headers["content-type"]
+            assert "job.upload" in csv_resp.text
+
+            keys_list = client.get("/api/v1/auth/keys", headers=ho).json()["keys"]
+            assert len(keys_list) == 3
+            assert client.delete(f"/api/v1/auth/keys/{viewer['key_id']}", headers=ho).status_code == 200
+            assert client.get("/api/v1/pipeline/jobs", headers=hv).status_code == 401
+    finally:
+        app.dependency_overrides.clear()
+
+
+def test_billing_quota_enforcement_and_stripe_webhook(tmp_path: Path) -> None:
+    import hashlib
+    import hmac
+    import json
+    import time
+    from app.main import get_job_store
+    from src.billing import current_period_ym
+
+    secret = "whsec_test_stripe_secret_123"
+    test_settings = Settings(
+        workspaces_dir=tmp_path / "workspaces",
+        jobs_db_path=tmp_path / "workspaces" / "jobs.db",
+        auth_mode="required",
+        allow_self_signup=True,
+        stripe_webhook_secret=secret,
+        default_plan="free",
+    )
+    app.dependency_overrides[get_settings] = lambda: test_settings
+    app.dependency_overrides[get_llm_dependency] = lambda: MockLLMClient()
+    try:
+        with TestClient(app) as client:
+            owner = client.post("/api/v1/auth/register", json={"display_name": "bill-co"}).json()
+            ho = {"X-API-Key": owner["api_key"]}
+            store = get_job_store(test_settings)
+            store.increment_usage(owner["tenant_id"], "jobs_per_month", current_period_ym(), 30)
+
+            with SAMPLE_NB_PATH.open("rb") as f:
+                blocked = client.post("/api/v1/pipeline/upload?sync=true", headers=ho, files={"file": ("s.ipynb", f, "application/json")})
+            assert blocked.status_code == 402
+
+            # Invalid signature rejected
+            payload = json.dumps({"data": {"object": {"customer": "cus_123", "metadata": {"tenant_id": owner["tenant_id"], "plan": "pro"}}}}).encode("utf-8")
+            assert client.post("/api/v1/billing/webhook", content=payload, headers={"Stripe-Signature": "t=1,v1=bad"}).status_code == 400
+
+            # Valid signed webhook upgrades tenant to pro
+            ts = str(int(time.time()))
+            sig = hmac.new(secret.encode("utf-8"), f"{ts}.".encode("utf-8") + payload, hashlib.sha256).hexdigest()
+            wh = client.post("/api/v1/billing/webhook", content=payload, headers={"Stripe-Signature": f"t={ts},v1={sig}"})
+            assert wh.status_code == 200
+            assert client.get("/api/v1/billing/usage", headers=ho).json()["plan"] == "pro"
+
+            with SAMPLE_NB_PATH.open("rb") as f:
+                ok_resp = client.post("/api/v1/pipeline/upload?sync=true", headers=ho, files={"file": ("sample_notebook.ipynb", f, "application/x-ipynb+json")})
+            assert ok_resp.status_code == 200
+    finally:
+        app.dependency_overrides.clear()
+
+
+def test_github_oauth_sso_and_retention_purge(tmp_path: Path) -> None:
+    import sqlite3
+    from app.main import get_job_store
+
+    # 1) Unconfigured OAuth returns clean 503
+    s_off = Settings(workspaces_dir=tmp_path / "ws1", jobs_db_path=tmp_path / "ws1/jobs.db", auth_mode="required", admin_api_key="adm_key_123", retention_days=7)
+    app.dependency_overrides[get_settings] = lambda: s_off
+    try:
+        with TestClient(app) as client:
+            assert client.get("/api/v1/auth/oauth/github/start", follow_redirects=False).status_code == 503
+            u = client.post("/api/v1/auth/register", json={"display_name": "norm"}).json()
+            assert client.delete("/api/v1/admin/retention/purge", headers={"X-API-Key": u["api_key"]}).status_code == 403
+
+            store = get_job_store(s_off)
+            store.create_job("oldjob1", "a.ipynb", status="completed", owner_id=u["tenant_id"])
+            conn = sqlite3.connect(str(s_off.jobs_db_path))
+            conn.execute("UPDATE jobs SET updated_at = '2020-01-01T00:00:00+00:00' WHERE job_id = 'oldjob1'")
+            conn.commit()
+            conn.close()
+            purge = client.delete("/api/v1/admin/retention/purge", headers={"X-API-Key": "adm_key_123"})
+            assert purge.status_code == 200
+            assert purge.json()["purged_count"] == 1
+    finally:
+        app.dependency_overrides.clear()
+
+    # 2) Configured OAuth redirects with CSRF state cookie
+    s_on = Settings(
+        workspaces_dir=tmp_path / "ws2",
+        jobs_db_path=tmp_path / "ws2/jobs.db",
+        github_oauth_client_id="cid123",
+        github_oauth_client_secret="csec123",
+    )
+    app.dependency_overrides[get_settings] = lambda: s_on
+    try:
+        with TestClient(app) as client:
+            r = client.get("/api/v1/auth/oauth/github/start", follow_redirects=False)
+            assert r.status_code == 302
+            assert "github.com/login/oauth/authorize" in r.headers["location"]
+            assert "gh_oauth_state" in r.cookies
+    finally:
+        app.dependency_overrides.clear()

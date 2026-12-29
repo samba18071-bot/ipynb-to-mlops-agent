@@ -168,7 +168,14 @@ class AuthSessionResponse(BaseModel):
     tenant_id: str
     display_name: str
     is_admin: bool
+    role: str = "owner"
+    scopes: list[str] = Field(default_factory=lambda: ["*"])
     api_key: str | None = None
+
+
+class CreateScopedKeyRequest(BaseModel):
+    display_name: str
+    role: str = "developer"
 
 
 class LLMConnectRequest(BaseModel):

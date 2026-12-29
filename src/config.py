@@ -39,6 +39,11 @@ class Settings(BaseSettings):
     allow_self_signup: bool = True
     admin_api_key: SecretStr | None = None
     secrets_encryption_key: SecretStr | None = None
+    github_oauth_client_id: str | None = None
+    github_oauth_client_secret: SecretStr | None = None
+    stripe_webhook_secret: SecretStr | None = None
+    default_plan: str = "free"
+    retention_days: int = 90
     rate_limit_per_min: int = 60
     upload_rate_limit_per_min: int = 10
 

@@ -1422,6 +1422,8 @@
       <p class="muted" style="margin-top:0;">Each workspace gets isolated jobs, rate limits, and in-memory BYOK LLM/GitHub credentials.</p>
       <label class="field">New Workspace Name <input type="text" id="regName" placeholder="alice-mlops" maxlength="60" /></label>
       <button type="button" class="btn primary full" id="regBtn">Create Isolated Workspace</button>
+      <a class="btn full" id="ghSsoBtn" href="/api/v1/auth/oauth/github/start" style="display:none;margin-top:8px;">Sign in with GitHub SSO</a>
+      <div class="muted" id="authRoleHint" style="margin-top:6px;"></div>
       <div id="newKeyBox" style="display:none;margin-top:10px;padding:10px;border:1px solid rgba(45,212,160,0.5);border-radius:8px;background:var(--bg);">
         <div class="ok-text">Save your API key (shown once):</div>
         <div id="newKeyVal" style="font-family:var(--mono);font-size:11px;word-break:break-all;margin:6px 0;"></div>
@@ -1550,6 +1552,13 @@
         </div>
       </div>
 
+      <div class="cloud-tabs" style="margin-bottom:14px;">
+        <button type="button" class="cloud-tab active" data-mon="health">Health & Telemetry</button>
+        <button type="button" class="cloud-tab" data-mon="audit">Audit Log</button>
+        <button type="button" class="cloud-tab" data-mon="billing">Usage & RBAC Keys</button>
+      </div>
+
+      <div class="cloud-pane active" id="monPaneHealth">
       <div class="mon-grid">
         <div class="rel-card" id="monMlopsCard">
           <div class="rel-num">MLOps Pipeline Health</div>
@@ -1582,6 +1591,54 @@
               <tr><td colspan="6" class="muted">No LLM traces yet.</td></tr>
             </tbody>
           </table>
+        </div>
+      </div>
+      </div>
+
+      <div class="cloud-pane" id="monPaneAudit">
+        <div class="rel-card">
+          <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:8px;">
+            <div class="rel-num">Immutable Audit Trail</div>
+            <a class="btn sm" href="/api/v1/audit/logs?format=csv">Export CSV</a>
+          </div>
+          <div style="overflow-x:auto;">
+            <table class="trace-table">
+              <thead><tr><th>Time</th><th>Actor</th><th>Action</th><th>Resource</th><th>Status</th></tr></thead>
+              <tbody id="auditTableBody"><tr><td colspan="5" class="muted">Sign in with owner/admin role to view audit logs.</td></tr></tbody>
+            </table>
+          </div>
+        </div>
+      </div>
+
+      <div class="cloud-pane" id="monPaneBilling">
+        <div class="mon-grid">
+          <div class="rel-card">
+            <div class="rel-num">Plan & Monthly Quotas</div>
+            <div id="billingPlanLabel" style="font-size:18px;font-weight:700;text-transform:uppercase;">FREE</div>
+            <div id="billingUsageList" style="display:flex;flex-direction:column;gap:6px;margin-top:6px;"></div>
+          </div>
+          <div class="rel-card">
+            <div class="rel-num">Issue Scoped RBAC API Key</div>
+            <label class="field" style="margin:0;">Key Name <input type="text" id="scopedKeyName" placeholder="ci-viewer" maxlength="60" /></label>
+            <label class="field" style="margin:6px 0 0;">Role
+              <select id="scopedKeyRole" style="width:100%;margin-top:4px;min-height:38px;border-radius:8px;border:1px solid var(--border-strong);background:var(--bg);color:var(--text);padding:0 10px;">
+                <option value="viewer">viewer (read-only)</option>
+                <option value="developer">developer (run & debug)</option>
+                <option value="admin">admin (full workspace)</option>
+              </select>
+            </label>
+            <button type="button" class="btn primary sm" id="createScopedKeyBtn" style="margin-top:8px;">Create Key</button>
+            <div id="scopedKeyOut" style="display:none;margin-top:6px;font-family:var(--mono);font-size:11px;word-break:break-all;color:var(--ok);"></div>
+          </div>
+        </div>
+        <div class="rel-card">
+          <div class="rel-num">Active Workspace Keys</div>
+          <div style="overflow-x:auto;">
+            <table class="trace-table">
+              <thead><tr><th>Key ID</th><th>Name</th><th>Role</th><th>Action</th></tr></thead>
+              <tbody id="scopedKeysBody"><tr><td colspan="4" class="muted">No keys loaded.</td></tr></tbody>
+            </table>
+          </div>
         </div>
       </div>
     </div>
@@ -1628,6 +1685,7 @@
     let maxUnlockedStep = 1;
     let selectedMode = "mlops";
     let activeCloudTab = "azure";
+    let activeMonTab = "health";
     let cloudAccounts = [];
     let monPollTimer = null;
     let selectedFile = null;
@@ -2535,9 +2593,68 @@
       }
     }
 
+    async function refreshAuditLogs() {
+      const tbody = document.getElementById("auditTableBody");
+      const res = await fetch("/api/v1/audit/logs?limit=50");
+      tbody.textContent = "";
+      if (!res.ok) {
+        const tr = el("tr"); const td = el("td", "muted", "Audit logs require owner/admin access (HTTP " + res.status + ")."); td.colSpan = 5; tr.appendChild(td); tbody.appendChild(tr); return;
+      }
+      const events = (await res.json()).events || [];
+      if (!events.length) {
+        const tr = el("tr"); const td = el("td", "muted", "No audit events recorded yet."); td.colSpan = 5; tr.appendChild(td); tbody.appendChild(tr); return;
+      }
+      events.forEach((ev) => {
+        const tr = el("tr");
+        tr.appendChild(el("td", "tabular", String(ev.created_at || "").slice(0, 19).replace("T", " ")));
+        tr.appendChild(el("td", "", ev.actor));
+        tr.appendChild(el("td", "", ev.action));
+        tr.appendChild(el("td", "", ev.resource));
+        const st = el("td"); st.appendChild(el("span", "badge completed", ev.status)); tr.appendChild(st);
+        tbody.appendChild(tr);
+      });
+    }
+
+    async function refreshBillingAndKeys() {
+      const uRes = await fetch("/api/v1/billing/usage");
+      const list = document.getElementById("billingUsageList");
+      list.textContent = "";
+      if (uRes.ok) {
+        const u = await uRes.json();
+        document.getElementById("billingPlanLabel").textContent = String(u.plan || "free").toUpperCase() + " · " + u.period;
+        Object.keys(u.limits || {}).forEach((k) => {
+          const lim = u.limits[k];
+          const used = (u.usage || {})[k] || 0;
+          list.appendChild(el("div", "ci-row", k.replace(/_/g, " ") + ": " + used + " / " + (lim < 0 ? "∞" : lim)));
+        });
+      }
+      const kRes = await fetch("/api/v1/auth/keys");
+      const kb = document.getElementById("scopedKeysBody");
+      kb.textContent = "";
+      if (!kRes.ok) {
+        const tr = el("tr"); const td = el("td", "muted", "Owner/admin role required to manage keys."); td.colSpan = 4; tr.appendChild(td); kb.appendChild(tr); return;
+      }
+      ((await kRes.json()).keys || []).forEach((k) => {
+        const tr = el("tr");
+        tr.appendChild(el("td", "tabular", k.key_id));
+        tr.appendChild(el("td", "", k.display_name));
+        tr.appendChild(el("td", "", k.role));
+        const td = el("td");
+        const rb = el("button", "btn sm danger", "Revoke");
+        rb.type = "button"; rb.style.minHeight = "24px"; rb.style.padding = "0 8px";
+        rb.addEventListener("click", async () => {
+          await fetch("/api/v1/auth/keys/" + encodeURIComponent(k.key_id), { method: "DELETE" });
+          refreshBillingAndKeys();
+        });
+        td.appendChild(rb); tr.appendChild(td); kb.appendChild(tr);
+      });
+    }
+
     function openMonitorModal() {
       document.getElementById("monitorModal").classList.add("open");
       refreshMonitoring();
+      if (activeMonTab === "audit") refreshAuditLogs();
+      if (activeMonTab === "billing") refreshBillingAndKeys();
       if (monPollTimer) clearInterval(monPollTimer);
       monPollTimer = setInterval(refreshMonitoring, 5000);
     }
@@ -2739,6 +2856,8 @@
     function openAuthModal() {
       document.getElementById("authError").textContent = "";
       document.getElementById("newKeyBox").style.display = "none";
+      document.getElementById("ghSsoBtn").style.display = appConfig.github_sso_enabled ? "inline-flex" : "none";
+      document.getElementById("authRoleHint").textContent = appConfig.authenticated && appConfig.role ? "Current role: " + appConfig.role : "";
       document.getElementById("logoutBtn").style.display =
         (appConfig.auth_mode === "required" && appConfig.authenticated) ? "inline-flex" : "none";
       document.getElementById("authModal").classList.add("open");
@@ -2831,7 +2950,39 @@
     document.getElementById("modeMlopsBtn").addEventListener("click", () => setPipelineMode("mlops"));
     document.getElementById("modeLlmopsBtn").addEventListener("click", () => setPipelineMode("llmops"));
     document.getElementById("closeMonBtn").addEventListener("click", closeMonitorModal);
-    document.getElementById("refreshMonBtn").addEventListener("click", refreshMonitoring);
+    document.getElementById("refreshMonBtn").addEventListener("click", () => {
+      refreshMonitoring();
+      if (activeMonTab === "audit") refreshAuditLogs();
+      if (activeMonTab === "billing") refreshBillingAndKeys();
+    });
+    document.querySelectorAll("[data-mon]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        activeMonTab = btn.dataset.mon;
+        document.querySelectorAll("[data-mon]").forEach((b) => b.classList.toggle("active", b.dataset.mon === activeMonTab));
+        document.getElementById("monPaneHealth").classList.toggle("active", activeMonTab === "health");
+        document.getElementById("monPaneAudit").classList.toggle("active", activeMonTab === "audit");
+        document.getElementById("monPaneBilling").classList.toggle("active", activeMonTab === "billing");
+        if (activeMonTab === "audit") refreshAuditLogs();
+        if (activeMonTab === "billing") refreshBillingAndKeys();
+      });
+    });
+    document.getElementById("createScopedKeyBtn").addEventListener("click", async () => {
+      const out = document.getElementById("scopedKeyOut");
+      out.style.display = "none";
+      const res = await fetch("/api/v1/auth/keys", {
+        method: "POST", headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          display_name: document.getElementById("scopedKeyName").value.trim() || "scoped-key",
+          role: document.getElementById("scopedKeyRole").value,
+        }),
+      });
+      const body = await res.json();
+      if (!res.ok) { showToast(body.detail || "Key creation failed", "warn"); return; }
+      out.textContent = "Copy once: " + body.api_key;
+      out.style.display = "block";
+      document.getElementById("scopedKeyName").value = "";
+      refreshBillingAndKeys();
+    });
     document.getElementById("cloudCloseBtn").addEventListener("click", () => document.getElementById("cloudModal").classList.remove("open"));
     document.querySelectorAll(".cloud-tab").forEach((tab) => {
       tab.addEventListener("click", () => {

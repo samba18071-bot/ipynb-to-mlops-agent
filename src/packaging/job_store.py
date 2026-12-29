@@ -105,7 +105,48 @@ class JobStore:
                     tenant_id TEXT NOT NULL,
                     display_name TEXT NOT NULL,
                     is_admin INTEGER NOT NULL DEFAULT 0,
+                    role TEXT NOT NULL DEFAULT 'owner',
+                    scopes_json TEXT NOT NULL DEFAULT '["*"]',
                     created_at TEXT NOT NULL
+                )
+                """,
+            )
+            self._exec(
+                conn,
+                """
+                CREATE TABLE IF NOT EXISTS audit_logs (
+                    event_id TEXT PRIMARY KEY,
+                    tenant_id TEXT NOT NULL,
+                    actor TEXT NOT NULL,
+                    action TEXT NOT NULL,
+                    resource TEXT NOT NULL,
+                    status TEXT NOT NULL,
+                    request_id TEXT,
+                    metadata_json TEXT NOT NULL DEFAULT '{}',
+                    created_at TEXT NOT NULL
+                )
+                """,
+            )
+            self._exec(
+                conn,
+                """
+                CREATE TABLE IF NOT EXISTS tenant_plans (
+                    tenant_id TEXT PRIMARY KEY,
+                    plan TEXT NOT NULL DEFAULT 'free',
+                    stripe_customer_id TEXT,
+                    updated_at TEXT NOT NULL
+                )
+                """,
+            )
+            self._exec(
+                conn,
+                """
+                CREATE TABLE IF NOT EXISTS usage_events (
+                    tenant_id TEXT NOT NULL,
+                    metric TEXT NOT NULL,
+                    period_ym TEXT NOT NULL,
+                    count INTEGER NOT NULL DEFAULT 0,
+                    PRIMARY KEY (tenant_id, metric, period_ym)
                 )
                 """,
             )
@@ -140,6 +181,13 @@ class JobStore:
                 for col_name, col_type in migrations:
                     if col_name not in existing_cols:
                         self._exec(conn, f"ALTER TABLE jobs ADD COLUMN {col_name} {col_type}")
+                key_cols = {
+                    row["name"] for row in self._fetchall(conn, "PRAGMA table_info(api_keys)")
+                }
+                if "role" not in key_cols:
+                    self._exec(conn, "ALTER TABLE api_keys ADD COLUMN role TEXT NOT NULL DEFAULT 'owner'")
+                if "scopes_json" not in key_cols:
+                    self._exec(conn, """ALTER TABLE api_keys ADD COLUMN scopes_json TEXT NOT NULL DEFAULT '["*"]'""")
             conn.commit()
 
     def ping(self) -> bool:
@@ -231,15 +279,18 @@ class JobStore:
         tenant_id: str,
         display_name: str,
         is_admin: bool = False,
+        role: str = "owner",
+        scopes: list[str] | None = None,
     ) -> None:
         now = _utc_now()
         p = self._ph
+        scopes_str = json.dumps(scopes if scopes is not None else ["*"])
         with self._lock, self._connect() as conn:
             self._exec(
                 conn,
-                f"INSERT INTO api_keys (key_hash, tenant_id, display_name, is_admin, created_at) "
-                f"VALUES ({p}, {p}, {p}, {p}, {p})",
-                (key_hash, tenant_id, display_name, 1 if is_admin else 0, now),
+                f"INSERT INTO api_keys (key_hash, tenant_id, display_name, is_admin, role, scopes_json, created_at) "
+                f"VALUES ({p}, {p}, {p}, {p}, {p}, {p}, {p})",
+                (key_hash, tenant_id, display_name, 1 if is_admin else 0, role, scopes_str, now),
             )
             conn.commit()
 
@@ -248,10 +299,163 @@ class JobStore:
         with self._lock, self._connect() as conn:
             row = self._fetchone(
                 conn,
-                f"SELECT key_hash, tenant_id, display_name, is_admin, created_at FROM api_keys WHERE key_hash = {p}",
+                f"SELECT key_hash, tenant_id, display_name, is_admin, role, scopes_json, created_at FROM api_keys WHERE key_hash = {p}",
                 (key_hash,),
             )
         return dict(row) if row else None
+
+    def list_api_keys(self, tenant_id: str) -> list[dict[str, Any]]:
+        p = self._ph
+        with self._lock, self._connect() as conn:
+            rows = self._fetchall(
+                conn,
+                f"SELECT key_hash, display_name, is_admin, role, scopes_json, created_at FROM api_keys WHERE tenant_id = {p} ORDER BY created_at DESC",
+                (tenant_id,),
+            )
+        out: list[dict[str, Any]] = []
+        for r in rows:
+            d = dict(r)
+            out.append(
+                {
+                    "key_id": str(d["key_hash"])[:16],
+                    "key_hash": str(d["key_hash"]),
+                    "display_name": str(d["display_name"]),
+                    "role": str(d.get("role") or "owner"),
+                    "scopes": json.loads(d.get("scopes_json") or '["*"]'),
+                    "created_at": str(d["created_at"]),
+                }
+            )
+        return out
+
+    def revoke_api_key(self, tenant_id: str, key_id_prefix: str) -> bool:
+        p = self._ph
+        with self._lock, self._connect() as conn:
+            cur = self._exec(
+                conn,
+                f"DELETE FROM api_keys WHERE tenant_id = {p} AND (key_hash = {p} OR key_hash LIKE {p})",
+                (tenant_id, key_id_prefix, f"{key_id_prefix}%"),
+            )
+            deleted = (cur.rowcount or 0) > 0
+            conn.commit()
+        return deleted
+
+    def record_audit_event(
+        self,
+        event_id: str,
+        tenant_id: str,
+        actor: str,
+        action: str,
+        resource: str,
+        status: str = "ok",
+        request_id: str | None = None,
+        metadata: dict[str, Any] | None = None,
+    ) -> None:
+        now = _utc_now()
+        p = self._ph
+        with self._lock, self._connect() as conn:
+            self._exec(
+                conn,
+                f"INSERT INTO audit_logs (event_id, tenant_id, actor, action, resource, status, request_id, metadata_json, created_at) "
+                f"VALUES ({p}, {p}, {p}, {p}, {p}, {p}, {p}, {p}, {p})",
+                (event_id, tenant_id, actor, action, resource, status, request_id, json.dumps(metadata or {}), now),
+            )
+            conn.commit()
+
+    def list_audit_events(self, tenant_id: str | None = None, limit: int = 100) -> list[dict[str, Any]]:
+        safe_limit = max(1, min(limit, 500))
+        p = self._ph
+        with self._lock, self._connect() as conn:
+            if tenant_id is not None:
+                rows = self._fetchall(
+                    conn,
+                    f"SELECT * FROM audit_logs WHERE tenant_id = {p} ORDER BY created_at DESC LIMIT {p}",
+                    (tenant_id, safe_limit),
+                )
+            else:
+                rows = self._fetchall(
+                    conn,
+                    f"SELECT * FROM audit_logs ORDER BY created_at DESC LIMIT {p}",
+                    (safe_limit,),
+                )
+        return [
+            {
+                "event_id": r["event_id"],
+                "tenant_id": r["tenant_id"],
+                "actor": r["actor"],
+                "action": r["action"],
+                "resource": r["resource"],
+                "status": r["status"],
+                "request_id": r["request_id"],
+                "metadata": json.loads(r["metadata_json"] or "{}"),
+                "created_at": r["created_at"],
+            }
+            for r in rows
+        ]
+
+    def get_tenant_plan(self, tenant_id: str, default_plan: str = "free") -> dict[str, Any]:
+        p = self._ph
+        with self._lock, self._connect() as conn:
+            row = self._fetchone(
+                conn,
+                f"SELECT tenant_id, plan, stripe_customer_id, updated_at FROM tenant_plans WHERE tenant_id = {p}",
+                (tenant_id,),
+            )
+        if row:
+            return dict(row)
+        return {"tenant_id": tenant_id, "plan": default_plan, "stripe_customer_id": None, "updated_at": ""}
+
+    def set_tenant_plan(self, tenant_id: str, plan: str, stripe_customer_id: str | None = None) -> None:
+        now = _utc_now()
+        p = self._ph
+        with self._lock, self._connect() as conn:
+            self._exec(
+                conn,
+                f"INSERT INTO tenant_plans (tenant_id, plan, stripe_customer_id, updated_at) "
+                f"VALUES ({p}, {p}, {p}, {p}) "
+                f"ON CONFLICT (tenant_id) DO UPDATE SET plan = EXCLUDED.plan, "
+                f"stripe_customer_id = COALESCE(EXCLUDED.stripe_customer_id, tenant_plans.stripe_customer_id), "
+                f"updated_at = EXCLUDED.updated_at",
+                (tenant_id, plan, stripe_customer_id, now),
+            )
+            conn.commit()
+
+    def increment_usage(self, tenant_id: str, metric: str, period_ym: str, amount: int = 1) -> int:
+        p = self._ph
+        with self._lock, self._connect() as conn:
+            self._exec(
+                conn,
+                f"INSERT INTO usage_events (tenant_id, metric, period_ym, count) "
+                f"VALUES ({p}, {p}, {p}, {p}) "
+                f"ON CONFLICT (tenant_id, metric, period_ym) DO UPDATE SET count = usage_events.count + EXCLUDED.count",
+                (tenant_id, metric, period_ym, amount),
+            )
+            row = self._fetchone(
+                conn,
+                f"SELECT count FROM usage_events WHERE tenant_id = {p} AND metric = {p} AND period_ym = {p}",
+                (tenant_id, metric, period_ym),
+            )
+            conn.commit()
+        return int(row["count"]) if row else amount
+
+    def get_usage_summary(self, tenant_id: str, period_ym: str) -> dict[str, int]:
+        p = self._ph
+        with self._lock, self._connect() as conn:
+            rows = self._fetchall(
+                conn,
+                f"SELECT metric, count FROM usage_events WHERE tenant_id = {p} AND period_ym = {p}",
+                (tenant_id, period_ym),
+            )
+        return {str(r["metric"]): int(r["count"]) for r in rows}
+
+    def purge_expired_jobs(self, cutoff_iso: str) -> list[str]:
+        p = self._ph
+        with self._lock, self._connect() as conn:
+            rows = self._fetchall(conn, f"SELECT job_id FROM jobs WHERE updated_at < {p}", (cutoff_iso,))
+            ids = [str(r["job_id"]) for r in rows]
+            if ids:
+                self._exec(conn, f"DELETE FROM jobs WHERE updated_at < {p}", (cutoff_iso,))
+            conn.commit()
+        return ids
 
     def create_job(
         self,

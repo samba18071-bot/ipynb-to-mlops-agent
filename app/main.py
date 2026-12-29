@@ -1,12 +1,17 @@
 import asyncio
+import csv
+import io
 import json
 import re
+import secrets
 import threading
 import uuid
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import asynccontextmanager
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, AsyncIterator
+from urllib.parse import urlencode
 
 import httpx
 from fastapi import (
@@ -20,7 +25,7 @@ from fastapi import (
     Response,
     UploadFile,
 )
-from fastapi.responses import FileResponse, HTMLResponse, PlainTextResponse, StreamingResponse
+from fastapi.responses import FileResponse, HTMLResponse, PlainTextResponse, RedirectResponse, StreamingResponse
 from pydantic import SecretStr
 
 from app.schemas import (
@@ -30,6 +35,7 @@ from app.schemas import (
     CIDebugResponse,
     CIStatusResponse,
     CompleteJobRequest,
+    CreateScopedKeyRequest,
     DeployRequest,
     DeployResponse,
     DiffReport,
@@ -48,6 +54,7 @@ from src.agent.llmops_graph import build_llmops_graph, get_llmops_mermaid
 from src.agent.llmops_judge import judge_generated_llmops_project
 from src.agent.llm_client import LLMClient, OpenAICompatibleLLMClient, get_llm_client
 from src.auth import (
+    ROLE_SCOPES,
     SESSION_COOKIE_NAME,
     SlidingWindowRateLimiter,
     TenantPrincipal,
@@ -56,6 +63,7 @@ from src.auth import (
     generate_api_key,
     hash_api_key,
 )
+from src.billing import current_period_ym, get_plan_limits, verify_stripe_signature
 from src.config import Settings, get_settings
 from src.cloud_connectors import (
     AWSCloudLinkRequest,
@@ -313,6 +321,63 @@ def _assert_job_access(record: dict[str, Any], principal: TenantPrincipal) -> No
     if principal.is_admin or owner_id == principal.tenant_id:
         return
     raise HTTPException(status_code=403, detail="Access denied for this job.")
+
+
+def _require_scope(principal: TenantPrincipal, scope: str) -> None:
+    if not principal.has_scope(scope):
+        raise HTTPException(
+            status_code=403,
+            detail=f"Role '{principal.role}' lacks required permission '{scope}'.",
+        )
+
+
+def _audit(
+    store: JobStore,
+    principal: TenantPrincipal | None,
+    action: str,
+    resource: str,
+    status: str = "ok",
+    request: Request | None = None,
+    metadata: dict[str, Any] | None = None,
+) -> None:
+    try:
+        tid = principal.tenant_id if principal else "system"
+        actor = f"{principal.display_name} ({principal.role})" if principal else "system"
+        req_id = request.headers.get("X-Request-ID") if request else None
+        store.record_audit_event(
+            event_id=uuid.uuid4().hex[:16],
+            tenant_id=tid,
+            actor=actor,
+            action=action,
+            resource=resource,
+            status=status,
+            request_id=req_id,
+            metadata=metadata,
+        )
+    except Exception as exc:
+        log_json_event("audit_write_error", action=action, error=type(exc).__name__)
+
+
+def _enforce_quota(
+    store: JobStore,
+    principal: TenantPrincipal,
+    metric: str,
+    default_plan: str = "free",
+) -> None:
+    if principal.is_admin:
+        return
+    plan_info = store.get_tenant_plan(principal.tenant_id, default_plan=default_plan)
+    limits = get_plan_limits(str(plan_info.get("plan", default_plan)))
+    cap = limits.get(metric, -1)
+    period = current_period_ym()
+    if cap >= 0:
+        used = store.get_usage_summary(principal.tenant_id, period).get(metric, 0)
+        if used >= cap:
+            raise HTTPException(
+                status_code=402,
+                detail=f"Monthly quota reached for {metric} ({used}/{cap}) on '{plan_info['plan']}' plan. Upgrade to Pro or Enterprise.",
+            )
+    store.increment_usage(principal.tenant_id, metric, period, 1)
 
 
 def get_llm_dependency(settings: Settings = Depends(get_settings)) -> LLMClient:
@@ -863,13 +928,19 @@ def auth_register(
         tenant_id=tenant_id,
         display_name=display_name,
         is_admin=False,
+        role="owner",
+        scopes=["*"],
     )
+    principal_tmp = TenantPrincipal(tenant_id=tenant_id, display_name=display_name, role="owner", scopes=["*"])
+    _audit(store, principal_tmp, "auth.register", tenant_id, request=request)
     _snapshot_sqlite_to_object_store(store, obj_store)
     _set_session_cookie(response, request, raw_key)
     return AuthSessionResponse(
         tenant_id=tenant_id,
         display_name=display_name,
         is_admin=False,
+        role="owner",
+        scopes=["*"],
         api_key=raw_key,
     )
 
@@ -885,11 +956,14 @@ def auth_login(
     principal = authenticate_api_key(payload.api_key, store, settings.admin_api_key)
     if principal is None:
         raise HTTPException(status_code=401, detail="Invalid API key.")
+    _audit(store, principal, "auth.login", principal.tenant_id, request=request)
     _set_session_cookie(response, request, payload.api_key.strip())
     return AuthSessionResponse(
         tenant_id=principal.tenant_id,
         display_name=principal.display_name,
         is_admin=principal.is_admin,
+        role=principal.role,
+        scopes=principal.scopes or ["*"],
     )
 
 
@@ -905,7 +979,255 @@ def auth_me(principal: TenantPrincipal = Depends(get_current_principal)) -> Auth
         tenant_id=principal.tenant_id,
         display_name=principal.display_name,
         is_admin=principal.is_admin,
+        role=principal.role,
+        scopes=principal.scopes or ["*"],
     )
+
+
+@app.post("/api/v1/auth/keys")
+def create_scoped_api_key(
+    payload: CreateScopedKeyRequest,
+    request: Request,
+    principal: TenantPrincipal = Depends(get_current_principal),
+    settings: Settings = Depends(get_settings),
+    store: JobStore = Depends(get_job_store),
+    obj_store: ObjectStore = Depends(get_object_store),
+) -> dict[str, Any]:
+    """Issue a role-scoped API key (viewer, developer, or admin) within the current workspace."""
+    _require_scope(principal, "keys:manage")
+    role = payload.role.strip().lower()
+    if role not in {"viewer", "developer", "admin"}:
+        raise HTTPException(status_code=400, detail="Role must be 'viewer', 'developer', or 'admin'.")
+    name = payload.display_name.strip()
+    if not name or len(name) > 60:
+        raise HTTPException(status_code=400, detail="display_name must be 1-60 characters.")
+    raw_key = generate_api_key()
+    scopes = sorted(ROLE_SCOPES[role])
+    key_hash = hash_api_key(raw_key)
+    store.create_api_key(
+        key_hash=key_hash,
+        tenant_id=principal.tenant_id,
+        display_name=name,
+        is_admin=False,
+        role=role,
+        scopes=scopes,
+    )
+    _audit(store, principal, "auth.key_created", key_hash[:16], request=request, metadata={"role": role, "name": name})
+    _snapshot_sqlite_to_object_store(store, obj_store)
+    return {
+        "key_id": key_hash[:16],
+        "display_name": name,
+        "role": role,
+        "scopes": scopes,
+        "api_key": raw_key,
+    }
+
+
+@app.get("/api/v1/auth/keys")
+def list_scoped_api_keys(
+    principal: TenantPrincipal = Depends(get_current_principal),
+    store: JobStore = Depends(get_job_store),
+) -> dict[str, Any]:
+    _require_scope(principal, "keys:manage")
+    keys = store.list_api_keys(principal.tenant_id)
+    for k in keys:
+        k.pop("key_hash", None)
+    return {"keys": keys}
+
+
+@app.delete("/api/v1/auth/keys/{key_id}")
+def revoke_scoped_api_key(
+    key_id: str,
+    request: Request,
+    principal: TenantPrincipal = Depends(get_current_principal),
+    store: JobStore = Depends(get_job_store),
+    obj_store: ObjectStore = Depends(get_object_store),
+) -> dict[str, Any]:
+    _require_scope(principal, "keys:manage")
+    if len(key_id) < 8:
+        raise HTTPException(status_code=400, detail="Invalid key_id.")
+    ok = store.revoke_api_key(principal.tenant_id, key_id)
+    if not ok:
+        raise HTTPException(status_code=404, detail="API key not found.")
+    _audit(store, principal, "auth.key_revoked", key_id, request=request)
+    _snapshot_sqlite_to_object_store(store, obj_store)
+    return {"revoked": True, "key_id": key_id}
+
+
+@app.get("/api/v1/auth/oauth/github/start")
+def github_oauth_start(settings: Settings = Depends(get_settings)) -> RedirectResponse:
+    if not settings.github_oauth_client_id or not _has_secret(settings.github_oauth_client_secret):
+        raise HTTPException(status_code=503, detail="GitHub OAuth SSO is not configured on this server.")
+    state = secrets.token_urlsafe(24)
+    params = urlencode(
+        {
+            "client_id": settings.github_oauth_client_id,
+            "scope": "read:user repo workflow",
+            "state": state,
+        }
+    )
+    resp = RedirectResponse(url=f"https://github.com/login/oauth/authorize?{params}", status_code=302)
+    resp.set_cookie("gh_oauth_state", state, httponly=True, samesite="lax", max_age=600)
+    return resp
+
+
+@app.get("/api/v1/auth/oauth/github/callback")
+def github_oauth_callback(
+    code: str,
+    state: str,
+    request: Request,
+    settings: Settings = Depends(get_settings),
+    store: JobStore = Depends(get_job_store),
+    obj_store: ObjectStore = Depends(get_object_store),
+) -> RedirectResponse:
+    expected_state = request.cookies.get("gh_oauth_state")
+    if not expected_state or not secrets.compare_digest(expected_state, state):
+        raise HTTPException(status_code=400, detail="Invalid OAuth CSRF state.")
+    if not settings.github_oauth_client_id or not _has_secret(settings.github_oauth_client_secret):
+        raise HTTPException(status_code=503, detail="GitHub OAuth SSO is not configured.")
+    assert settings.github_oauth_client_secret is not None
+
+    with httpx.Client(timeout=20.0) as client:
+        tok_resp = client.post(
+            "https://github.com/login/oauth/access_token",
+            headers={"Accept": "application/json"},
+            data={
+                "client_id": settings.github_oauth_client_id,
+                "client_secret": settings.github_oauth_client_secret.get_secret_value(),
+                "code": code,
+            },
+        )
+        tok_resp.raise_for_status()
+        gh_token = tok_resp.json().get("access_token")
+        if not gh_token:
+            raise HTTPException(status_code=401, detail="GitHub OAuth token exchange failed.")
+        u_resp = client.get(
+            "https://api.github.com/user",
+            headers={"Authorization": f"Bearer {gh_token}", "Accept": "application/vnd.github+json"},
+        )
+        u_resp.raise_for_status()
+        gh_login = str(u_resp.json().get("login") or "gh-user")
+
+    tenant_id = f"gh_{gh_login.lower()[:24]}"
+    raw_key = generate_api_key()
+    store.create_api_key(
+        key_hash=hash_api_key(raw_key),
+        tenant_id=tenant_id,
+        display_name=gh_login,
+        is_admin=False,
+        role="owner",
+        scopes=["*"],
+    )
+    _audit(store, TenantPrincipal(tenant_id=tenant_id, display_name=gh_login, role="owner"), "auth.oauth_login", "github", request=request)
+    _snapshot_sqlite_to_object_store(store, obj_store)
+    resp = RedirectResponse(url="/", status_code=302)
+    resp.delete_cookie("gh_oauth_state")
+    _set_session_cookie(resp, request, raw_key)
+    return resp
+
+
+@app.get("/api/v1/audit/logs")
+def get_audit_logs(
+    limit: int = Query(default=100, ge=1, le=500),
+    format: str = Query(default="json"),
+    principal: TenantPrincipal = Depends(get_current_principal),
+    store: JobStore = Depends(get_job_store),
+) -> Any:
+    """Return immutable tenant audit log entries as JSON or downloadable CSV."""
+    _require_scope(principal, "audit:read")
+    owner_filter = None if principal.is_admin else principal.tenant_id
+    events = store.list_audit_events(tenant_id=owner_filter, limit=limit)
+    if format.lower() == "csv":
+        buf = io.StringIO()
+        writer = csv.DictWriter(
+            buf,
+            fieldnames=["created_at", "event_id", "tenant_id", "actor", "action", "resource", "status", "request_id"],
+        )
+        writer.writeheader()
+        for e in events:
+            writer.writerow({k: e.get(k, "") for k in writer.fieldnames})
+        return Response(
+            content=buf.getvalue(),
+            media_type="text/csv",
+            headers={"Content-Disposition": 'attachment; filename="audit_logs.csv"'},
+        )
+    return {"events": events}
+
+
+@app.get("/api/v1/billing/usage")
+def get_billing_usage(
+    principal: TenantPrincipal = Depends(get_current_principal),
+    settings: Settings = Depends(get_settings),
+    store: JobStore = Depends(get_job_store),
+) -> dict[str, Any]:
+    plan_info = store.get_tenant_plan(principal.tenant_id, default_plan=settings.default_plan)
+    period = current_period_ym()
+    used = store.get_usage_summary(principal.tenant_id, period)
+    return {
+        "tenant_id": principal.tenant_id,
+        "plan": plan_info["plan"],
+        "period": period,
+        "limits": get_plan_limits(str(plan_info["plan"])),
+        "usage": {
+            "jobs_per_month": used.get("jobs_per_month", 0),
+            "ci_debug_per_month": used.get("ci_debug_per_month", 0),
+            "cloud_syncs_per_month": used.get("cloud_syncs_per_month", 0),
+        },
+    }
+
+
+@app.post("/api/v1/billing/webhook")
+async def stripe_billing_webhook(
+    request: Request,
+    settings: Settings = Depends(get_settings),
+    store: JobStore = Depends(get_job_store),
+    obj_store: ObjectStore = Depends(get_object_store),
+) -> dict[str, Any]:
+    if not _has_secret(settings.stripe_webhook_secret):
+        raise HTTPException(status_code=503, detail="STRIPE_WEBHOOK_SECRET is not configured.")
+    assert settings.stripe_webhook_secret is not None
+    raw = await request.body()
+    sig = request.headers.get("Stripe-Signature")
+    if not verify_stripe_signature(raw, sig, settings.stripe_webhook_secret.get_secret_value()):
+        raise HTTPException(status_code=400, detail="Invalid Stripe-Signature.")
+    event = json.loads(raw.decode("utf-8"))
+    obj = (event.get("data") or {}).get("object") or {}
+    meta = obj.get("metadata") or {}
+    tenant_id = str(meta.get("tenant_id") or "")
+    target_plan = str(meta.get("plan") or "pro").lower()
+    if tenant_id and target_plan in {"free", "pro", "enterprise"}:
+        store.set_tenant_plan(tenant_id, target_plan, stripe_customer_id=str(obj.get("customer") or "") or None)
+        store.record_audit_event(
+            event_id=uuid.uuid4().hex[:16],
+            tenant_id=tenant_id,
+            actor="stripe_webhook",
+            action="billing.plan_updated",
+            resource=target_plan,
+            status="ok",
+        )
+        _snapshot_sqlite_to_object_store(store, obj_store)
+    return {"received": True}
+
+
+@app.delete("/api/v1/admin/retention/purge")
+def purge_old_workspaces(
+    request: Request,
+    principal: TenantPrincipal = Depends(get_current_principal),
+    settings: Settings = Depends(get_settings),
+    store: JobStore = Depends(get_job_store),
+    obj_store: ObjectStore = Depends(get_object_store),
+) -> dict[str, Any]:
+    if not principal.is_admin:
+        raise HTTPException(status_code=403, detail="Admin privilege required.")
+    cutoff = (datetime.now(timezone.utc) - timedelta(days=max(1, settings.retention_days))).isoformat()
+    purged_ids = store.purge_expired_jobs(cutoff)
+    for jid in purged_ids:
+        delete_workspace(settings.workspaces_dir, jid)
+        if obj_store.backend_name != "local":
+            obj_store.delete(f"jobs/{jid}/{jid}.zip")
+    _audit(store, principal, "admin.retention_purge", f"{settings.retention_days}d", request=request, metadata={"purged": len(purged_ids)})
+    _snapshot_sqlite_to_object_store(store, obj_store)
+    return {"purged_count": len(purged_ids), "cutoff": cutoff}
 
 
 @app.post("/api/v1/auth/llm/connect", response_model=LLMConnectResponse)
@@ -1019,6 +1341,9 @@ def pipeline_config(
         "storage_backend": settings.storage_backend.lower(),
         "queue_backend": "redis" if settings.redis_url else "thread",
         "secrets_mode": "encrypted_db" if _has_secret(settings.secrets_encryption_key) else "memory",
+        "role": principal.role if principal else None,
+        "github_sso_enabled": bool(settings.github_oauth_client_id and _has_secret(settings.github_oauth_client_secret)),
+        "retention_days": settings.retention_days,
     }
 
 
@@ -1122,6 +1447,7 @@ def link_cloud_account(
     obj_store: ObjectStore = Depends(get_object_store),
 ) -> dict[str, Any]:
     """Validate and store a tenant's OIDC cloud account configuration (encrypted at rest when configured)."""
+    _require_scope(principal, "cloud:manage")
     p = _validate_cloud_provider(provider)
     model_cls = {
         "azure": AzureCloudLinkRequest,
@@ -1137,6 +1463,7 @@ def link_cloud_account(
     _vault.set_cloud(
         principal.tenant_id, p, cfg, store=store, enc_key=settings.secrets_encryption_key
     )
+    _audit(store, principal, "cloud.link", p)
     _snapshot_sqlite_to_object_store(store, obj_store)
     return summarize_cloud_config(p, cfg)
 
@@ -1149,10 +1476,12 @@ def unlink_cloud_account(
     store: JobStore = Depends(get_job_store),
     obj_store: ObjectStore = Depends(get_object_store),
 ) -> dict[str, Any]:
+    _require_scope(principal, "cloud:manage")
     p = _validate_cloud_provider(provider)
     _vault.clear_cloud(
         principal.tenant_id, p, store=store, enc_key=settings.secrets_encryption_key
     )
+    _audit(store, principal, "cloud.unlink", p)
     _snapshot_sqlite_to_object_store(store, obj_store)
     return {"provider": p, "connected": False}
 
@@ -1165,6 +1494,7 @@ def sync_cloud_account_to_github(
     store: JobStore = Depends(get_job_store),
 ) -> dict[str, Any]:
     """Encrypt and sync a linked Azure/AWS/GCP OIDC configuration to the tenant's GitHub repository."""
+    _require_scope(principal, "cloud:manage")
     p = _validate_cloud_provider(provider)
     cfg = _vault.get_cloud(
         principal.tenant_id, p, store=store, enc_key=settings.secrets_encryption_key
@@ -1175,6 +1505,7 @@ def sync_cloud_account_to_github(
     if not _has_secret(token) or not repo:
         raise HTTPException(status_code=400, detail="Connect GitHub first before syncing cloud config.")
     assert token is not None
+    _enforce_quota(store, principal, "cloud_syncs_per_month", settings.default_plan)
 
     secrets_map, vars_map = build_github_actions_payload(p, cfg)
     try:
@@ -1189,6 +1520,7 @@ def sync_cloud_account_to_github(
             status_code=502,
             detail=f"GitHub config sync failed: {type(exc).__name__}",
         ) from exc
+    _audit(store, principal, "cloud.sync_github", f"{p}:{repo}")
     return {"provider": p, "repo": repo, **result}
 
 
@@ -1215,9 +1547,11 @@ async def upload_notebook(
     store: JobStore = Depends(get_job_store),
     obj_store: ObjectStore = Depends(get_object_store),
 ) -> UploadResponse:
+    _require_scope(principal, "jobs:run")
     _enforce_rate_limit(
         _upload_limiter, f"upload:{principal.tenant_id}", settings.upload_rate_limit_per_min
     )
+    _enforce_quota(store, principal, "jobs_per_month", settings.default_plan)
     mode = (pipeline_mode or "mlops").strip().lower()
     if mode not in ALLOWED_PIPELINE_MODES:
         raise HTTPException(status_code=400, detail="pipeline_mode must be 'mlops' or 'llmops'.")
@@ -1278,6 +1612,7 @@ async def upload_notebook(
         owner_id=principal.tenant_id,
         pipeline_mode=mode,
     )
+    _audit(store, principal, "job.upload", job_id, metadata={"mode": mode, "input_type": input_type})
     _snapshot_sqlite_to_object_store(store, obj_store)
     _metrics.record_upload(input_type)
 
@@ -1641,6 +1976,7 @@ def delete_job_endpoint(
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
+    _require_scope(principal, "jobs:delete")
     rec = store.get_job(job_id)
     if rec is not None:
         _assert_job_access(rec, principal)
@@ -1653,6 +1989,7 @@ def delete_job_endpoint(
         obj_store.delete(f"jobs/{job_id}/{job_id}.zip")
     if not deleted_db and not deleted_ws:
         raise HTTPException(status_code=404, detail=f"Job {job_id} not found")
+    _audit(store, principal, "job.delete", job_id)
     _snapshot_sqlite_to_object_store(store, obj_store)
     return {"deleted": True, "job_id": job_id}
 
@@ -1667,6 +2004,7 @@ def deploy_job_to_github(
     store: JobStore = Depends(get_job_store),
     obj_store: ObjectStore = Depends(get_object_store),
 ) -> DeployResponse:
+    _require_scope(principal, "jobs:run")
     if not payload.confirm:
         raise HTTPException(
             status_code=400,
@@ -1891,7 +2229,8 @@ def trigger_ci_auto_debug(
     store: JobStore = Depends(get_job_store),
     obj_store: ObjectStore = Depends(get_object_store),
 ) -> CIDebugResponse:
-    """Manually trigger the self-healing GitHub Actions PR auto-debugger on a failed PR."""
+    _require_scope(principal, "jobs:run")
+    _enforce_quota(store, principal, "ci_debug_per_month", settings.default_plan)
     try:
         validate_job_id(job_id)
     except ValueError as exc:
@@ -1966,6 +2305,7 @@ def complete_ci_gated_job(
     store: JobStore = Depends(get_job_store),
     obj_store: ObjectStore = Depends(get_object_store),
 ) -> DeployResponse:
+    _require_scope(principal, "jobs:run")
     if not payload.confirm:
         raise HTTPException(status_code=400, detail="Completion requires confirm=true.")
     try:

@@ -16,11 +16,27 @@ from src.packaging.job_store import JobStore
 SESSION_COOKIE_NAME = "mlops_session"
 
 
+ROLE_SCOPES: dict[str, set[str]] = {
+    "owner": {"*"},
+    "admin": {"*"},
+    "developer": {"jobs:read", "jobs:run", "monitoring:read"},
+    "viewer": {"jobs:read", "monitoring:read"},
+}
+
+
 @dataclass
 class TenantPrincipal:
     tenant_id: str
     display_name: str
     is_admin: bool = False
+    role: str = "owner"
+    scopes: list[str] | None = None
+
+    def has_scope(self, required: str) -> bool:
+        if self.is_admin or self.role in {"owner", "admin"}:
+            return True
+        active = set(self.scopes) if self.scopes is not None else ROLE_SCOPES.get(self.role, set())
+        return "*" in active or required in active
 
 
 def hash_api_key(raw_key: str) -> str:
@@ -52,15 +68,20 @@ def authenticate_api_key(
         if admin_val and secrets.compare_digest(
             hash_api_key(candidate), hash_api_key(admin_val)
         ):
-            return TenantPrincipal(tenant_id="admin", display_name="Admin", is_admin=True)
+            return TenantPrincipal(tenant_id="admin", display_name="Admin", is_admin=True, role="owner", scopes=["*"])
 
     rec = store.lookup_api_key(hash_api_key(candidate))
     if rec is None:
         return None
+    role = str(rec.get("role") or "owner")
+    raw_scopes = rec.get("scopes_json")
+    scopes = json.loads(raw_scopes) if isinstance(raw_scopes, str) and raw_scopes else list(ROLE_SCOPES.get(role, {"*"}))
     return TenantPrincipal(
         tenant_id=str(rec["tenant_id"]),
         display_name=str(rec["display_name"]),
         is_admin=bool(rec.get("is_admin", False)),
+        role=role,
+        scopes=scopes,
     )
 
 

@@ -37,6 +37,12 @@ jobs:
       - name: Run pytest
         run: pytest -v
 
+      - name: Run SAST security scan (Bandit)
+        run: |
+          pip install bandit pip-audit
+          bandit -r app src -ll -q
+          pip-audit -r requirements.txt || echo "::warning::Dependency audit reported findings; review output above."
+
   build-and-push:
     needs: test
     if: github.ref == 'refs/heads/main' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch')

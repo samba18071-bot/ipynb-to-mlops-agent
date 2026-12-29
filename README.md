@@ -62,6 +62,8 @@ When hosted publicly (e.g., Azure Container Apps):
 - Each workspace receives an isolated tenant ID, SHA-256 hashed API key (`mlops_...`), HttpOnly session cookie, per-tenant sliding-window rate limits, and isolated job/GitHub access (`403` cross-tenant block).
 - Supports **`.ipynb`**, **`.pkl`** (statically inspected via `pickletools.genops()`), and **`.zip` multi-file project archives** (`.ipynb`, `.py`, `.pkl`, `requirements.txt`, zip-slip/zip-bomb protected, up to 25 MB).
 - Observability: structured JSON request logs with `X-Request-ID`, `GET /health` (liveness), `GET /ready` (DB readiness), and Prometheus `GET /metrics`.
+- Enterprise Governance: **RBAC & Scoped API keys** (`owner`, `admin`, `developer`, `viewer` via `/api/v1/auth/keys`), immutable **Audit Logs** (`GET /api/v1/audit/logs?format=csv|json`), **Stripe Billing & Quota Metering** (`GET /api/v1/billing/usage`, `POST /api/v1/billing/webhook` HMAC verification), **GitHub OAuth SSO** (`/api/v1/auth/oauth/github/start`), and admin **Retention Purge** (`DELETE /api/v1/admin/retention/purge`).
+- Supply-Chain CI Security: GitHub Actions runs **Bandit SAST** (`bandit -r app src -ll -q`) and **`pip-audit`** dependency checks alongside `pytest`.
 
 Open `http://127.0.0.1:8000/` for the built-in Web UI (drag-and-drop upload, live animated LangGraph flowchart over SSE, recent SQLite jobs, judge scorecard, file preview browser, `.zip` download, and GitHub PR modal).
 
