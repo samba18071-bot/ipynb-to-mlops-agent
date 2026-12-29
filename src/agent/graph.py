@@ -37,6 +37,8 @@ class PipelineState(TypedDict, total=False):
     enable_sandbox_verify: bool
     sandbox_image: str
     sandbox_timeout_seconds: int
+    verifier_dataset_path: str | None
+    verifier_config_json: str | None
 
     ir: NotebookIR
     binary_files: dict[str, bytes]
@@ -300,6 +302,44 @@ def build_pipeline_graph(llm_client: LLMClient | None = None):
             else "completed_with_warnings"
         )
 
+        logs = list(state.get("stage_logs", []))
+        verifier_verdict: str | None = None
+        verifier_first_div: str | None = None
+        verifier_report_url: str | None = None
+        ds_path_raw = state.get("verifier_dataset_path")
+        if ds_path_raw and state["notebook_name"].lower().endswith(".ipynb"):
+            try:
+                import json as _json
+                from src.verifier.config_suggester import suggest_verifier_config
+                from src.verifier.runner import verify_refactor
+                from src.verifier.schemas import VerifierConfig
+
+                ws_root_v = Path(state["workspaces_dir"])
+                v_dir = ws_root_v / state["job_id"] / "verifier"
+                v_dir.mkdir(parents=True, exist_ok=True)
+                nb_tmp = v_dir / "original.ipynb"
+                nb_tmp.write_bytes(state["raw_bytes"])
+                if state.get("verifier_config_json"):
+                    v_cfg = VerifierConfig.model_validate(_json.loads(state["verifier_config_json"] or "{}"))
+                else:
+                    v_cfg = suggest_verifier_config(nb_tmp, ws_root_v / state["job_id"] / "repo")
+                v_rep = verify_refactor(
+                    notebook_path=nb_tmp,
+                    refactored_path=ws_root_v / state["job_id"] / "repo",
+                    dataset_path=Path(ds_path_raw),
+                    config=v_cfg,
+                    out_dir=v_dir,
+                )
+                verifier_verdict = v_rep.verdict
+                verifier_first_div = v_rep.first_divergence.stage if v_rep.first_divergence else None
+                verifier_report_url = f"/api/v1/pipeline/verify/{state['job_id']}/report?format=html"
+                logs.append(f"verify: refactor verifier verdict={v_rep.verdict} ({v_rep.reason})")
+            except Exception as exc:
+                verifier_verdict = "INCONCLUSIVE"
+                logs.append(f"verify: skipped ({type(exc).__name__})")
+
+        logs.append(f"package: wrote workspace and zip archive (status={status})")
+
         diff_report = DiffReport(
             job_id=state["job_id"],
             removed_magics=state["ir"].removed_magics,
@@ -317,10 +357,10 @@ def build_pipeline_graph(llm_client: LLMClient | None = None):
             sandbox_executed=sandbox_executed,
             sandbox_passed=sandbox_passed,
             sandbox_output=sandbox_output,
+            verifier_verdict=verifier_verdict,
+            verifier_first_divergence=verifier_first_div,
+            verifier_report_url=verifier_report_url,
         )
-
-        logs = list(state.get("stage_logs", []))
-        logs.append(f"package: wrote workspace and zip archive (status={status})")
 
         ws_root = Path(state["workspaces_dir"])
         job_dir = write_workspace(

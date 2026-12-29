@@ -50,6 +50,9 @@ class DiffReport(BaseModel):
     sandbox_executed: bool = False
     sandbox_passed: bool | None = None
     sandbox_output: str | None = None
+    verifier_verdict: str | None = None
+    verifier_first_divergence: str | None = None
+    verifier_report_url: str | None = None
 
 
 class UploadResponse(BaseModel):

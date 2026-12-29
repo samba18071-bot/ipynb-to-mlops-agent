@@ -7,6 +7,7 @@ import {
   Compass,
   Eye,
   EyeOff,
+  FlaskConical,
   FolderKanban,
   GitPullRequest,
   KeyRound,
@@ -21,6 +22,7 @@ import {
   JobsDrawer,
   LlmModal,
   MonitoringModal,
+  VerifyModal,
 } from '@/components/Modals';
 import { PipelineProgressBar } from '@/components/PipelineProgressBar';
 import {
@@ -98,6 +100,7 @@ export default function App() {
   const [cloudOpen, setCloudOpen] = useState(false);
   const [authOpen, setAuthOpen] = useState(false);
   const [monOpen, setMonOpen] = useState(false);
+  const [verifyOpen, setVerifyOpen] = useState(false);
 
   const [toasts, setToasts] = useState<ToastItem[]>([]);
   const toastSeq = useRef(0);
@@ -674,6 +677,9 @@ export default function App() {
               <button type="button" className="pill-btn" onClick={() => setMonOpen(true)}>
                 <Activity size={13} /> Monitoring
               </button>
+              <button type="button" className="pill-btn" onClick={() => setVerifyOpen(true)}>
+                <FlaskConical size={13} /> Verify
+              </button>
               {(config.auth_mode === 'required' || config.tenant_id) && (
                 <button
                   type="button"
@@ -878,6 +884,7 @@ export default function App() {
         notify={notify}
       />
       <MonitoringModal open={monOpen} onClose={() => setMonOpen(false)} notify={notify} />
+      <VerifyModal open={verifyOpen} onClose={() => setVerifyOpen(false)} notify={notify} />
 
       {/* Toasts */}
       <div className="toast-host" aria-live="polite">

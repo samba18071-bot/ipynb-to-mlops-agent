@@ -3,6 +3,7 @@ import {
   Activity,
   Cloud,
   Download,
+  FlaskConical,
   GitPullRequest,
   KeyRound,
   LogOut,
@@ -799,6 +800,130 @@ export function MonitoringModal({
                 </tbody>
               </table>
             </div>
+          </div>
+        )}
+      </div>
+    </div>
+  );
+}
+
+/* ─── Refactor Verifier Modal ─── */
+interface VerifierStageView {
+  stage: string;
+  status: string;
+  details: string;
+  notebook_cell?: number | null;
+  refactored_location?: string | null;
+  likely_cause?: string | null;
+}
+
+interface VerifierApiResponse {
+  verify_id: string;
+  json_url: string;
+  html_url: string;
+  report: {
+    verdict: 'MATCH' | 'MISMATCH' | 'INCONCLUSIVE';
+    deterministic: boolean;
+    reason: string;
+    stages: VerifierStageView[];
+    first_divergence?: VerifierStageView | null;
+  };
+}
+
+export function VerifyModal({
+  open,
+  onClose,
+  notify,
+}: {
+  open: boolean;
+  onClose: () => void;
+  notify: (msg: string, kind?: 'ok' | 'err' | 'info') => void;
+}) {
+  const [nbFile, setNbFile] = useState<File | null>(null);
+  const [refFile, setRefFile] = useState<File | null>(null);
+  const [dsFile, setDsFile] = useState<File | null>(null);
+  const [cfgFile, setCfgFile] = useState<File | null>(null);
+  const [busy, setBusy] = useState(false);
+  const [result, setResult] = useState<VerifierApiResponse | null>(null);
+
+  if (!open) return null;
+
+  const runVerify = async () => {
+    if (!nbFile || !refFile || !dsFile) {
+      notify('Select notebook (.ipynb), refactored (.zip), and dataset (.csv).', 'err');
+      return;
+    }
+    setBusy(true);
+    try {
+      const form = new FormData();
+      form.append('notebook', nbFile);
+      form.append('refactored', refFile);
+      form.append('dataset', dsFile);
+      if (cfgFile) form.append('config', cfgFile);
+      const res = await fetch('/api/v1/pipeline/verify', { method: 'POST', body: form });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.detail || `HTTP ${res.status}`);
+      setResult(data as VerifierApiResponse);
+      notify(`Verifier verdict: ${data.report?.verdict || 'DONE'}`, data.report?.verdict === 'MATCH' ? 'ok' : data.report?.verdict === 'MISMATCH' ? 'err' : 'info');
+    } catch (e) {
+      notify(e instanceof Error ? e.message : 'Verification failed', 'err');
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  return (
+    <div className="backdrop" onClick={onClose}>
+      <div className="modal-card wide" onClick={(e) => e.stopPropagation()}>
+        <div className="panel-head" style={{ marginBottom: 10 }}>
+          <div>
+            <h3 className="panel-title" style={{ fontSize: 17 }}>
+              <FlaskConical size={16} style={{ verticalAlign: -2, marginRight: 6 }} />
+              Refactor Verifier (Docker Sandbox)
+            </h3>
+            <p className="panel-sub">Compare original .ipynb vs refactored .zip across 7 stages in an isolated no-network container.</p>
+          </div>
+          <button type="button" className="btn sm" onClick={onClose}><X size={14} /></button>
+        </div>
+
+        <div className="rel-grid" style={{ gridTemplateColumns: 'repeat(auto-fit, minmax(210px, 1fr))', marginBottom: 12 }}>
+          <label className="field">Original Notebook (.ipynb)<input type="file" accept=".ipynb" onChange={(e) => setNbFile(e.target.files?.[0] || null)} /></label>
+          <label className="field">Refactored Repo (.zip)<input type="file" accept=".zip" onChange={(e) => setRefFile(e.target.files?.[0] || null)} /></label>
+          <label className="field">Dataset (.csv)<input type="file" accept=".csv" onChange={(e) => setDsFile(e.target.files?.[0] || null)} /></label>
+          <label className="field">Config (optional .yaml/.json)<input type="file" accept=".yaml,.yml,.json" onChange={(e) => setCfgFile(e.target.files?.[0] || null)} /></label>
+        </div>
+
+        <div style={{ display: 'flex', gap: 8, alignItems: 'center', marginBottom: 12, flexWrap: 'wrap' }}>
+          <button type="button" className="btn primary sm" disabled={busy || !nbFile || !refFile || !dsFile} onClick={runVerify}>
+            {busy ? 'Running 3 Isolated Sandbox Passes…' : 'Verify Refactor'}
+          </button>
+          {result && (
+            <>
+              <span className={`badge ${result.report.verdict === 'MATCH' ? 'completed' : result.report.verdict === 'MISMATCH' ? 'failed' : 'awaiting_ci'}`}>
+                {result.report.verdict}
+              </span>
+              <a className="btn sm" href={result.html_url} target="_blank" rel="noopener noreferrer">Open HTML Report</a>
+              <a className="btn sm" href={result.json_url} target="_blank" rel="noopener noreferrer"><Download size={13} /> JSON</a>
+            </>
+          )}
+        </div>
+
+        {result && (
+          <div className="rel-card" style={{ overflowX: 'auto' }}>
+            <div style={{ fontSize: 12.5, marginBottom: 8 }}>{result.report.reason}</div>
+            <table className="data-table">
+              <thead><tr><th>Stage</th><th>Status</th><th>Details</th><th>Cause</th></tr></thead>
+              <tbody>
+                {result.report.stages.map((s) => (
+                  <tr key={s.stage}>
+                    <td><code>{s.stage}</code></td>
+                    <td>{s.status}</td>
+                    <td>{s.details}</td>
+                    <td className="muted">{s.likely_cause || '—'}</td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
           </div>
         )}
       </div>
