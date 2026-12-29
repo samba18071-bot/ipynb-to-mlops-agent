@@ -29,6 +29,8 @@ EDA_ONLY_MODULES: set[str] = {"matplotlib", "seaborn", "plotly", "IPython"}
 
 FRAMEWORK_MAP: dict[str, str] = {
     "sklearn": "scikit-learn",
+    "cv2": "opencv-python-headless",
+    "PIL": "pillow",
     "torch": "torch",
     "tensorflow": "tensorflow",
     "keras": "keras",
@@ -44,9 +46,12 @@ FRAMEWORK_MAP: dict[str, str] = {
 
 PINNED_VERSIONS: dict[str, str] = {
     "scikit-learn": "scikit-learn==1.5.2",
+    "opencv-python-headless": "opencv-python-headless==4.10.0.84",
+    "pillow": "pillow==11.0.0",
     "pandas": "pandas==2.2.3",
     "numpy": "numpy==2.1.3",
     "mlflow": "mlflow==2.17.2",
+    "sqlalchemy": "sqlalchemy==2.0.36",
     "torch": "torch==2.5.1",
     "tensorflow": "tensorflow==2.18.0",
     "keras": "keras==3.6.0",
@@ -157,7 +162,7 @@ def analyze_code_cell(source: str) -> CellAnalysis:
 def map_frameworks_and_pins(imports: list[str]) -> tuple[list[str], list[str]]:
     """Map detected import names to ML frameworks and pinned pip requirements."""
     frameworks: set[str] = set()
-    pkgs: set[str] = {"fastapi", "uvicorn", "pydantic", "mlflow", "joblib"}
+    pkgs: set[str] = {"fastapi", "uvicorn", "pydantic", "mlflow", "joblib", "sqlalchemy"}
 
     for mod in imports:
         pkg = FRAMEWORK_MAP.get(mod)

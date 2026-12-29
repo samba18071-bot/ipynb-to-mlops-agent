@@ -16,6 +16,7 @@ Rules:
 - Never modify or emit protected infrastructure files (Dockerfile, .dockerignore, .github/workflows/ci-cd.yml, src/mlflow_utils.py, dvc.yaml).
 - Never introduce eval, exec, os.system, hardcoded local/Colab paths, or static secrets.
 - Keep FastAPI GET /health and POST /predict, Pydantic v2 BaseModel schemas, and MLflow tracking intact.
+- Use Pydantic v2 APIs only: @field_validator / @model_validator (never @validator), and min_length/max_length/pattern (never min_items/max_items/regex).
 - Do not load models at module import time."""
 
 SECRET_SCRUB_PATTERNS = (

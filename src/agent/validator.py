@@ -59,6 +59,21 @@ def _ast_security_lint(path: str, tree: ast.AST) -> list[str]:
                 errors.append(f"{path}: Lint violation - google.colab import is not allowed")
         elif isinstance(node, (ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef)):
             defined_names.add(node.name)
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                for dec in node.decorator_list:
+                    dec_name = None
+                    if isinstance(dec, ast.Name):
+                        dec_name = dec.id
+                    elif isinstance(dec, ast.Call):
+                        if isinstance(dec.func, ast.Name):
+                            dec_name = dec.func.id
+                        elif isinstance(dec.func, ast.Attribute):
+                            dec_name = dec.func.attr
+                    if dec_name in {"validator", "root_validator"}:
+                        errors.append(
+                            f"{path}: Lint violation - deprecated Pydantic v1 @{dec_name} decorator at line {node.lineno} "
+                            "(use @field_validator or @model_validator)"
+                        )
         elif isinstance(node, ast.Call):
             func = node.func
             if isinstance(func, ast.Name) and func.id in {"eval", "exec"}:
@@ -70,6 +85,16 @@ def _ast_security_lint(path: str, tree: ast.AST) -> list[str]:
                 and func.attr == "system"
             ):
                 errors.append(f"{path}: Lint violation - unsafe os.system() call at line {node.lineno}")
+            elif isinstance(func, ast.Name) and func.id in {
+                "conlist", "conset", "constr", "conint", "confloat", "condecimal",
+            }:
+                for kw in node.keywords:
+                    if kw.arg in {"min_items", "max_items", "regex"}:
+                        replacement = {"min_items": "min_length", "max_items": "max_length", "regex": "pattern"}[kw.arg]
+                        errors.append(
+                            f"{path}: Lint violation - Pydantic v1 argument '{kw.arg}' in {func.id}() "
+                            f"at line {node.lineno} (use '{replacement}=')"
+                        )
 
     # Catch missing typing imports (e.g. `model: Any = None` without `from typing import Any`)
     missing_typing: set[str] = set()

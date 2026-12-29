@@ -31,19 +31,19 @@ SYSTEM_PROMPT = """You are a senior MLOps and Backend Systems Engineer.
 Convert the provided NotebookIR JSON into a clean, modular, production-ready Python 3.11+ project.
 Return ONLY a valid JSON object mapping relative file paths to their full file contents.
 Required keys:
-- "src/data.py": data loading and preprocessing functions (configurable DATA_PATH env var defaulting to data/<filename>)
-- "src/train.py": sklearn Pipeline training with MLflow experiment tracking (using src.mlflow_utils), parameter/metric logging, and joblib model export to models/model.pkl
-- "src/predict.py": inference wrapper with explicit Pydantic BaseModel input/output schemas and Field constraints
+- "src/data.py": data loading and preprocessing functions. If the notebook uses sklearn built-in or synthetic data (load_iris, load_digits, make_classification, make_regression, generated arrays), src/data.py MUST create or load that same data in code and NEVER require an external CSV file. Use a configurable DATA_PATH env var only when the notebook actually reads a CSV.
+- "src/train.py": training with MLflow experiment tracking (using src.mlflow_utils), parameter/metric logging, and model export. For sklearn notebooks use an sklearn Pipeline and log_training_summary(params=..., metrics=..., model=pipeline). For notebooks whose primary framework is torch (deep learning), src/train.py MUST keep a PyTorch nn.Module and training loop, call start_mlflow_run(experiment_name='...') and log_training_summary(params=..., metrics=...) WITHOUT model=, and save the model with torch.save(model.state_dict(), 'models/model.pt'). NEVER replace a torch model with a scikit-learn estimator.
+- "src/predict.py": inference wrapper with explicit Pydantic BaseModel input/output schemas and Field constraints. For torch notebooks, rebuild the same nn.Module architecture, import torch lazily INSIDE functions (never at module import time), and load models/model.pt.
 - "app/main.py": FastAPI serving app using lifespan model loading, GET /health, and POST /predict
-- "tests/test_smoke.py": pytest unit and FastAPI TestClient smoke tests (including 422 validation test)
+- "tests/test_smoke.py": pytest unit and FastAPI TestClient smoke tests (including 422 validation test). Do not call the real prediction path with a valid payload when the model may be missing.
 
 Rules:
 - Never include IPython magics (!pip, %matplotlib), Colab calls, eval/exec, os.system, or hardcoded secrets.
 - Never load model artifacts (joblib.load, pickle.load, torch.load) at module import time; load lazily inside functions or inside FastAPI lifespan only if the file exists.
-- Use Pydantic v2 (@field_validator / @model_validator), never deprecated @validator.
+- Use Pydantic v2 only: @field_validator / @model_validator (never @validator or @root_validator), and Field/conlist/constr arguments min_length/max_length/pattern (never min_items/max_items/regex).
 - Parse dates with pd.to_datetime(...) instead of .str.split("/").
 - Fit StandardScaler/preprocessors inside sklearn Pipeline AFTER train_test_split (never before splitting).
-- In src/train.py, call start_mlflow_run and log_training_summary from src.mlflow_utils and never pass deprecated use_label_encoder to XGBClassifier.
+- In src/train.py, import start_mlflow_run and log_training_summary from src.mlflow_utils. Use exactly this pattern: "with start_mlflow_run(experiment_name='...') as run:" followed by "log_training_summary(params={...}, metrics={...}, model=clf)". Do NOT pass "run" positionally or an "artifacts" argument to log_training_summary. Never pass deprecated use_label_encoder to XGBClassifier.
 - In tests/test_smoke.py, do not assume models/model.pkl exists at test time (test GET /health and POST /predict 422 validation).
 - Rewrite hardcoded local/Colab paths to configurable environment variables or relative paths under data/.
 - Do NOT return Dockerfile, .github/workflows/ci-cd.yml, requirements.txt, or src/mlflow_utils.py (these are rendered deterministically).

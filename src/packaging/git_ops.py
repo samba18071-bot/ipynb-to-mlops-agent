@@ -424,7 +424,17 @@ def get_latest_main_deploy_status(
 
     if run_status != "completed":
         return CIStatusResult(ci_status="pending", summary=summary, run_url=run_url)
-    if run_conclusion in fail_conclusions or any(item["conclusion"] in fail_conclusions for item in summary):
+    failed_jobs = [item for item in summary if item["conclusion"] in fail_conclusions]
+    deploy_succeeded = any(
+        item["name"].lower() == "deploy" and item["conclusion"] == "success" for item in summary
+    )
+    optional_only = bool(failed_jobs) and all(
+        item["name"].lower() == "publish-ghcr" for item in failed_jobs
+    )
+    if run_conclusion in fail_conclusions or failed_jobs:
+        # A failed optional GHCR publish does not undo a successful cloud deploy.
+        if optional_only and deploy_succeeded:
+            return CIStatusResult(ci_status="passed", summary=summary, run_url=run_url)
         return CIStatusResult(ci_status="failed", summary=summary, run_url=run_url)
     if run_conclusion in {"success", "neutral", "skipped"}:
         return CIStatusResult(ci_status="passed", summary=summary, run_url=run_url)

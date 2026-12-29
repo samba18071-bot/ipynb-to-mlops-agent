@@ -959,6 +959,14 @@ def _poll_main_deploy_until_done(
                 updated_hist = list(diff_ok.debug_history)
                 updated_hist[-1] = {**updated_hist[-1], "resolved": True}
                 store.update_diff_report(job_id, diff_ok.model_copy(update={"debug_history": updated_hist}))
+            ghcr_failed = any(
+                str(item.get("name", "")).lower() == "publish-ghcr"
+                and item.get("conclusion") in {"failure", "cancelled", "timed_out"}
+                for item in (res.summary or [])
+            )
+            deploy_log = "deploy: main workflow (test -> docker-sandbox -> publish -> deploy) succeeded"
+            if ghcr_failed:
+                deploy_log += " — Azure deploy succeeded; optional publish-ghcr step failed"
             store.update_ci_state(
                 job_id=job_id,
                 status="deployed",
@@ -967,7 +975,7 @@ def _poll_main_deploy_until_done(
                 ci_summary=res.summary or None,
                 ci_run_url=res.run_url,
                 ci_gate_active=False,
-                append_log="deploy: main workflow (test -> docker-sandbox -> publish -> deploy) succeeded",
+                append_log=deploy_log,
             )
             _schedule_snapshot_sqlite(store, obj_store)
             _metrics.record_job_status("deployed")

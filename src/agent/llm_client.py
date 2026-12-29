@@ -11,6 +11,39 @@ from src.config import Settings
 CODE_FENCE_RE = re.compile(r"^\s*```(?:json)?\s*(.*?)\s*```\s*$", re.DOTALL | re.IGNORECASE)
 
 
+def _parse_duration_seconds(raw: str) -> float | None:
+    """Parse provider reset/retry durations such as '25.5s', '1m2.5s', or '2h3m'."""
+    text = (raw or "").strip().lower()
+    if not text:
+        return None
+    try:
+        return float(text)
+    except ValueError:
+        pass
+    matches = re.findall(r"(\d+(?:\.\d+)?)(h|m|s)", text)
+    if not matches:
+        return None
+    total = 0.0
+    for value, unit in matches:
+        total += float(value) * {"h": 3600.0, "m": 60.0, "s": 1.0}[unit]
+    return total
+
+
+def _retry_wait_seconds(headers: dict[str, str], attempt: int, status_code: int) -> float:
+    """Compute a rate-limit backoff from provider headers, capped to keep requests bounded."""
+    if status_code == 429:
+        parsed = _parse_duration_seconds(headers.get("retry-after", ""))
+        if parsed is None:
+            parsed = _parse_duration_seconds(headers.get("x-ratelimit-reset-tokens", ""))
+        default_wait = 15.0 * (attempt + 1)
+        wait_s = default_wait if parsed is None else parsed + 1.0
+        return min(max(wait_s, 2.0), 65.0)
+    retry_after = _parse_duration_seconds(headers.get("retry-after", ""))
+    if retry_after is not None:
+        return min(max(retry_after + 1.0, 2.0), 65.0)
+    return min(10.0 * (attempt + 1), 65.0)
+
+
 class LLMClient(Protocol):
     """Protocol for structured JSON generation from an LLM."""
 
@@ -84,18 +117,15 @@ class OpenAICompatibleLLMClient:
         try:
             with httpx.Client(timeout=self._timeout) as client:
                 response: httpx.Response | None = None
-                for attempt in range(3):
+                max_attempts = 6
+                for attempt in range(max_attempts):
                     response = client.post(
                         f"{self._base_url}/chat/completions",
                         headers=headers,
                         json=payload,
                     )
-                    if response.status_code in {429, 502, 503} and attempt < 2:
-                        retry_after_raw = response.headers.get("retry-after", "")
-                        try:
-                            wait_s = min(max(float(retry_after_raw), 1.0), 30.0)
-                        except ValueError:
-                            wait_s = 10.0 * (attempt + 1)
+                    if response.status_code in {429, 502, 503} and attempt < max_attempts - 1:
+                        wait_s = _retry_wait_seconds(dict(response.headers), attempt, response.status_code)
                         time.sleep(wait_s)
                         continue
                     response.raise_for_status()
