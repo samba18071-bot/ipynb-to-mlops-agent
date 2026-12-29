@@ -98,6 +98,7 @@ export interface JobStatusResponse {
   ci_summary: CISummaryItem[];
   ci_run_url: string | null;
   ci_gate_active: boolean;
+  target_repo?: string | null;
 }
 
 export interface PipelineConfig {

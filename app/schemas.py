@@ -93,6 +93,7 @@ class JobStatusResponse(BaseModel):
     ci_summary: list[dict[str, str]] = Field(default_factory=list)
     ci_run_url: str | None = None
     ci_gate_active: bool = False
+    target_repo: str | None = None
 
 
 class GitHubConnectRequest(BaseModel):
@@ -116,6 +117,9 @@ class DeployRequest(BaseModel):
     gate_on_ci: bool = True
     auto_debug: bool = True
     sync_cloud_config: bool = False
+    create_new_repo: bool = False
+    new_repo_name: str | None = None
+    new_repo_private: bool = True
 
 
 class CIDebugResponse(BaseModel):
@@ -137,6 +141,7 @@ class DeployResponse(BaseModel):
     pr_number: int | None = None
     head_sha: str | None = None
     ci_status: str | None = None
+    target_repo: str | None = None
     message: str
 
 

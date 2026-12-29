@@ -596,7 +596,16 @@ export function StepRelease({
   mergeBusy: boolean;
   onOpenGithub: () => void;
   onOpenClouds: () => void;
-  onPushPr: (opts: { branch: string; title: string; gateOnCi: boolean; autoDebug: boolean; syncCloud: boolean }) => void;
+  onPushPr: (opts: {
+    branch: string;
+    title: string;
+    gateOnCi: boolean;
+    autoDebug: boolean;
+    syncCloud: boolean;
+    createNewRepo: boolean;
+    newRepoName: string;
+    newRepoPrivate: boolean;
+  }) => void;
   onRefreshCi: () => void;
   onAutoDebug: () => void;
   onMergeDeploy: () => void;
@@ -607,6 +616,9 @@ export function StepRelease({
   const [gateOnCi, setGateOnCi] = useState(true);
   const [autoDebug, setAutoDebug] = useState(true);
   const [syncCloud, setSyncCloud] = useState(false);
+  const [createNewRepo, setCreateNewRepo] = useState(false);
+  const [newRepoName, setNewRepoName] = useState(`mlops-service-${jobData.job_id}`);
+  const [newRepoPrivate, setNewRepoPrivate] = useState(true);
   const [confirmPush, setConfirmPush] = useState(false);
 
   const hasPr = Boolean(jobData.pr_url);
@@ -667,6 +679,47 @@ export function StepRelease({
             </>
           ) : !hasPr ? (
             <>
+              <div className="tabs" style={{ marginBottom: 6 }}>
+                <button
+                  type="button"
+                  className={`tab-btn${!createNewRepo ? ' active' : ''}`}
+                  style={{ flex: 1, minHeight: 32, padding: '0 8px' }}
+                  onClick={() => setCreateNewRepo(false)}
+                >
+                  Existing Repo
+                </button>
+                <button
+                  type="button"
+                  className={`tab-btn${createNewRepo ? ' active' : ''}`}
+                  style={{ flex: 1, minHeight: 32, padding: '0 8px' }}
+                  onClick={() => setCreateNewRepo(true)}
+                >
+                  Create New Repo
+                </button>
+              </div>
+              {createNewRepo && (
+                <>
+                  <label className="field" style={{ marginBottom: 4 }}>
+                    New Repo Name
+                    <input
+                      value={newRepoName}
+                      onChange={(e) => setNewRepoName(e.target.value)}
+                      placeholder="my-ml-service"
+                    />
+                  </label>
+                  <label className="check-row" style={{ marginBottom: 4 }}>
+                    <input
+                      type="checkbox"
+                      checked={newRepoPrivate}
+                      onChange={(e) => setNewRepoPrivate(e.target.checked)}
+                    />
+                    Create as private repository
+                  </label>
+                  <div className="faint" style={{ fontSize: 10.5, marginBottom: 4 }}>
+                    Tests, hardened docker-sandbox &amp; GHCR run immediately. Cloud deploy requires OIDC trust for the new repo.
+                  </div>
+                </>
+              )}
               <label className="field" style={{ marginBottom: 4 }}>
                 Branch
                 <input value={branch} onChange={(e) => setBranch(e.target.value)} />
@@ -689,23 +742,34 @@ export function StepRelease({
               </label>
               <label className="check-row">
                 <input type="checkbox" checked={confirmPush} onChange={(e) => setConfirmPush(e.target.checked)} />
-                Confirm push to {config.github_repo}
+                Confirm push to {createNewRepo ? (newRepoName.trim() || 'new repo') : config.github_repo}
               </label>
               <button
                 type="button"
                 className="btn primary sm"
-                disabled={deployBusy || !confirmPush}
-                onClick={() => onPushPr({ branch, title, gateOnCi, autoDebug, syncCloud })}
+                disabled={deployBusy || !confirmPush || (createNewRepo && !newRepoName.trim())}
+                onClick={() =>
+                  onPushPr({
+                    branch,
+                    title,
+                    gateOnCi,
+                    autoDebug,
+                    syncCloud,
+                    createNewRepo,
+                    newRepoName,
+                    newRepoPrivate,
+                  })
+                }
               >
                 {deployBusy ? <Loader2 size={14} className="spin" /> : <GitPullRequest size={14} />}
-                Push &amp; Open PR
+                {createNewRepo ? 'Create Repo & Open PR' : 'Push & Open PR'}
               </button>
             </>
           ) : (
             <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
               <div style={{ fontSize: 13 }}>
                 PR <strong>{jobData.pr_number ? `#${jobData.pr_number}` : 'Open'}</strong> on{' '}
-                <code>{jobData.branch_name}</code>
+                <code>{jobData.target_repo || config.github_repo}</code> · <code>{jobData.branch_name}</code>
               </div>
               <a className="btn sm" href={jobData.pr_url || '#'} target="_blank" rel="noopener noreferrer">
                 <ExternalLink size={13} /> View Pull Request

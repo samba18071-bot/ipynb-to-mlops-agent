@@ -463,19 +463,28 @@ export default function App() {
     gateOnCi: boolean;
     autoDebug: boolean;
     syncCloud: boolean;
+    createNewRepo: boolean;
+    newRepoName: string;
+    newRepoPrivate: boolean;
   }) => {
     if (!activeJobId) return;
     setDeployBusy(true);
     try {
-      await postJson(`/api/v1/pipeline/jobs/${encodeURIComponent(activeJobId)}/deploy`, {
-        confirm: true,
-        branch_name: opts.branch,
-        pr_title: opts.title,
-        gate_on_ci: opts.gateOnCi,
-        auto_debug: opts.autoDebug,
-        sync_cloud_config: opts.syncCloud,
-      });
-      notify('PR created — watching GitHub Actions!', 'ok');
+      const res = await postJson<{ target_repo?: string; message?: string }>(
+        `/api/v1/pipeline/jobs/${encodeURIComponent(activeJobId)}/deploy`,
+        {
+          confirm: true,
+          branch_name: opts.branch,
+          pr_title: opts.title,
+          gate_on_ci: opts.gateOnCi,
+          auto_debug: opts.autoDebug,
+          sync_cloud_config: opts.syncCloud,
+          create_new_repo: opts.createNewRepo,
+          new_repo_name: opts.createNewRepo ? opts.newRepoName.trim() : undefined,
+          new_repo_private: opts.newRepoPrivate,
+        },
+      );
+      notify(res.message || `PR created on ${res.target_repo || 'GitHub'} — watching Actions!`, 'ok');
       await syncJobState(activeJobId, false);
       watchCiStatus(activeJobId);
     } catch (e) {

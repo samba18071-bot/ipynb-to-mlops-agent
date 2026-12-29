@@ -2287,3 +2287,89 @@ def test_workspace_auto_restores_from_object_store_after_restart(tmp_path: Path)
             assert d_resp.json()["pr_number"] == 99
     finally:
         app.dependency_overrides.clear()
+
+
+def test_deploy_creates_new_repo_and_routes_ci_status_to_it(tmp_path: Path) -> None:
+    test_settings = Settings(
+        workspaces_dir=tmp_path / "workspaces",
+        jobs_db_path=tmp_path / "workspaces" / "jobs.db",
+        github_token="ghp_mocktoken1234567890123456",
+        github_repo="acme/default-repo",
+    )
+    app.dependency_overrides[get_settings] = lambda: test_settings
+    app.dependency_overrides[get_llm_dependency] = lambda: MockLLMClient()
+
+    try:
+        with TestClient(app) as client:
+            with SAMPLE_NB_PATH.open("rb") as f:
+                job_id = client.post(
+                    "/api/v1/pipeline/upload?sync=true",
+                    files={"file": ("sample_notebook.ipynb", f, "application/x-ipynb+json")},
+                ).json()["job_id"]
+
+            bad = client.post(
+                f"/api/v1/pipeline/jobs/{job_id}/deploy",
+                json={"confirm": True, "create_new_repo": True, "new_repo_name": "bad/name with spaces"},
+            )
+            assert bad.status_code == 400
+
+            seen_urls: list[str] = []
+            fake_http = MagicMock()
+            fake_http.__enter__.return_value = fake_http
+
+            def fake_get(url: str, params=None):
+                seen_urls.append(f"GET {url}")
+                if url == "https://api.github.com/user":
+                    return MagicMock(status_code=200, json=lambda: {"login": "acme"}, raise_for_status=lambda: None)
+                if url.endswith("/git/ref/heads/main"):
+                    return MagicMock(status_code=200, json=lambda: {"object": {"sha": "abc123"}}, raise_for_status=lambda: None)
+                if url.endswith("/actions/runs"):
+                    return MagicMock(
+                        status_code=200,
+                        json=lambda: {"workflow_runs": [{"name": "docker-sandbox", "status": "completed", "conclusion": "success", "html_url": "https://github.com/acme/brand-new-svc/actions/runs/1"}]},
+                        raise_for_status=lambda: None,
+                    )
+                return MagicMock(status_code=404, json=lambda: {}, raise_for_status=lambda: None)
+
+            def fake_post(url: str, json=None):
+                seen_urls.append(f"POST {url}")
+                if url == "https://api.github.com/user/repos":
+                    return MagicMock(status_code=201, json=lambda: {"default_branch": "main"}, raise_for_status=lambda: None)
+                if url.endswith("/git/refs"):
+                    return MagicMock(status_code=201, raise_for_status=lambda: None)
+                if url.endswith("/pulls"):
+                    return MagicMock(
+                        status_code=201,
+                        json=lambda: {"html_url": "https://github.com/acme/brand-new-svc/pull/1", "number": 1, "head": {"sha": "def456"}},
+                        raise_for_status=lambda: None,
+                    )
+                raise AssertionError(f"Unexpected POST {url}")
+
+            fake_http.get.side_effect = fake_get
+            fake_http.post.side_effect = fake_post
+            fake_http.put.return_value = MagicMock(status_code=201, json=lambda: {"commit": {"sha": "def456"}}, raise_for_status=lambda: None)
+
+            with patch("src.packaging.git_ops.httpx.Client", return_value=fake_http):
+                d_resp = client.post(
+                    f"/api/v1/pipeline/jobs/{job_id}/deploy",
+                    json={
+                        "confirm": True,
+                        "gate_on_ci": False,
+                        "create_new_repo": True,
+                        "new_repo_name": "brand-new-svc",
+                        "new_repo_private": True,
+                    },
+                )
+                assert d_resp.status_code == 200
+                data = d_resp.json()
+                assert data["target_repo"] == "acme/brand-new-svc"
+                assert data["pr_url"] == "https://github.com/acme/brand-new-svc/pull/1"
+
+                ci_resp = client.get(f"/api/v1/pipeline/jobs/{job_id}/ci-status")
+                assert ci_resp.status_code == 200
+                assert ci_resp.json()["ci_status"] == "passed"
+
+            assert "POST https://api.github.com/user/repos" in seen_urls
+            assert any("repos/acme/brand-new-svc/actions/runs" in u for u in seen_urls)
+    finally:
+        app.dependency_overrides.clear()

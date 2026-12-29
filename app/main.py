@@ -80,6 +80,7 @@ from src.ingestion.project_inspector import parse_project_zip_bytes
 from src.observability import MetricsRegistry, log_json_event, request_observability_middleware
 from src.packaging.git_ops import (
     commit_files_to_branch,
+    create_github_repository,
     fetch_failed_ci_logs,
     get_branch_ci_status,
     merge_pull_request,
@@ -1869,6 +1870,7 @@ def get_job_status(
             ci_summary=record.get("ci_summary", []),
             ci_run_url=record.get("ci_run_url"),
             ci_gate_active=record.get("ci_gate_active", False),
+            target_repo=record.get("target_repo"),
         )
 
     if not principal.is_admin:
@@ -2077,7 +2079,7 @@ def deploy_job_to_github(
             detail="Deployment requires explicit confirmation (confirm=true).",
         )
     token, repo, base_branch, _, _ = _resolve_github_config(principal, settings, store=store)
-    if not _has_secret(token) or not repo:
+    if not _has_secret(token) or (not repo and not payload.create_new_repo):
         raise HTTPException(
             status_code=400,
             detail="Connect GitHub first (or set GITHUB_TOKEN and GITHUB_REPO in .env).",
@@ -2098,6 +2100,32 @@ def deploy_job_to_github(
     except FileNotFoundError as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
 
+    target_repo = repo or ""
+    target_base_branch = base_branch
+    if payload.create_new_repo:
+        requested_name = (payload.new_repo_name or f"mlops-service-{job_id}").strip()
+        try:
+            created = create_github_repository(
+                github_token=token,
+                repo_name=requested_name,
+                private=payload.new_repo_private,
+                description=f"Autonomous {rec.get('pipeline_mode', 'mlops') if rec else 'mlops'} service for job {job_id}",
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        except httpx.HTTPStatusError as exc:
+            raise HTTPException(
+                status_code=502,
+                detail=f"GitHub repo creation returned HTTP {exc.response.status_code}. Check token repo creation permission.",
+            ) from exc
+        except httpx.HTTPError as exc:
+            raise HTTPException(
+                status_code=502,
+                detail=f"GitHub repo creation failed: {type(exc).__name__}",
+            ) from exc
+        target_repo = created.repo
+        target_base_branch = created.base_branch
+
     branch_name = payload.branch_name or f"mlops/job-{job_id}"
     pr_title = payload.pr_title or f"chore(mlops): scaffold service for job {job_id}"
 
@@ -2110,7 +2138,7 @@ def deploy_job_to_github(
                 continue
             try:
                 sec_map, var_map = build_github_actions_payload(p, cfg)
-                sync_cloud_config_to_github(token, repo, sec_map, var_map)
+                sync_cloud_config_to_github(token, target_repo, sec_map, var_map)
             except Exception as exc:
                 log_json_event("cloud_sync_warning", job_id=job_id, provider=p, error=type(exc).__name__)
 
@@ -2118,8 +2146,8 @@ def deploy_job_to_github(
         result = publish_workspace_to_github(
             project_dir=state["project_dir"],
             github_token=token,
-            github_repo=repo,
-            base_branch=base_branch,
+            github_repo=target_repo,
+            base_branch=target_base_branch,
             branch_name=branch_name,
             pr_title=pr_title,
         )
@@ -2157,7 +2185,8 @@ def deploy_job_to_github(
             head_sha=result.head_sha,
             ci_summary=[],
             ci_gate_active=True,
-            append_log=f"ci_cd: opened PR #{result.pr_number}; waiting for GitHub Actions to pass",
+            target_repo=target_repo,
+            append_log=f"ci_cd: opened PR #{result.pr_number} on {target_repo}; waiting for GitHub Actions to pass",
         )
         _schedule_snapshot_sqlite(store, obj_store)
         llm_client = _resolve_llm_client(principal, settings, fallback_llm, store=store)
@@ -2165,7 +2194,7 @@ def deploy_job_to_github(
             _poll_ci_until_done,
             job_id,
             token,
-            repo,
+            target_repo,
             result.branch_name,
             result.head_sha,
             store,
@@ -2182,7 +2211,8 @@ def deploy_job_to_github(
             pr_number=result.pr_number,
             head_sha=result.head_sha,
             ci_status="pending",
-            message=f"Opened PR #{result.pr_number} on {repo}. Download and completion locked until CI/CD passes.",
+            target_repo=target_repo,
+            message=f"Opened PR #{result.pr_number} on {target_repo}. Download and completion locked until CI/CD passes.",
         )
 
     store.update_ci_state(
@@ -2195,7 +2225,8 @@ def deploy_job_to_github(
         branch_name=result.branch_name,
         head_sha=result.head_sha,
         ci_gate_active=False,
-        append_log=f"deploy: opened PR #{result.pr_number} on {repo}",
+        target_repo=target_repo,
+        append_log=f"deploy: opened PR #{result.pr_number} on {target_repo}",
     )
     _schedule_snapshot_sqlite(store, obj_store)
     return DeployResponse(
@@ -2206,7 +2237,8 @@ def deploy_job_to_github(
         pr_number=result.pr_number,
         head_sha=result.head_sha,
         ci_status="not_gated",
-        message=f"Opened pull request on {repo}",
+        target_repo=target_repo,
+        message=f"Opened pull request on {target_repo}",
     )
 
 
@@ -2237,10 +2269,11 @@ def refresh_ci_status(
         )
 
     token, repo, _, _, _ = _resolve_github_config(principal, settings, store=store)
-    if _has_secret(token) and repo and rec.get("ci_status") != "passed":
+    target_repo = rec.get("target_repo") or repo
+    if _has_secret(token) and target_repo and rec.get("ci_status") != "passed":
         assert token is not None
         try:
-            res = get_branch_ci_status(token, repo, branch_name, head_sha=rec.get("head_sha"))
+            res = get_branch_ci_status(token, target_repo, branch_name, head_sha=rec.get("head_sha"))
             new_status = rec["status"]
             new_stage = rec["current_stage"]
             log_line = None
@@ -2351,7 +2384,7 @@ def trigger_ci_auto_debug(
         dbg = _run_ci_auto_debug(
             job_id=job_id,
             token=token,
-            repo=repo,
+            repo=rec.get("target_repo") or repo,
             branch_name=branch_name,
             head_sha=rec.get("head_sha"),
             llm_client=llm_client,
@@ -2379,7 +2412,7 @@ def trigger_ci_auto_debug(
             _poll_ci_until_done,
             job_id,
             token,
-            repo,
+            rec.get("target_repo") or repo,
             branch_name,
             dbg.head_sha,
             store,
@@ -2423,8 +2456,9 @@ def complete_ci_gated_job(
     final_stage = "done"
     if payload.merge_pr:
         token, repo, base_branch, _, _ = _resolve_github_config(principal, settings, store=store)
+        target_repo = rec.get("target_repo") or repo
         pr_number = rec.get("pr_number")
-        if not _has_secret(token) or not repo or not pr_number:
+        if not _has_secret(token) or not target_repo or not pr_number:
             raise HTTPException(
                 status_code=400,
                 detail="Active GitHub connection and open PR number are required to merge.",
@@ -2433,19 +2467,19 @@ def complete_ci_gated_job(
         try:
             merge_data = merge_pull_request(
                 github_token=token,
-                github_repo=repo,
+                github_repo=target_repo,
                 pr_number=int(pr_number),
                 commit_title=f"chore(mlops): merge verified service for job {job_id}",
             )
             merge_sha = str(merge_data.get("sha") or "") or None
-            msg = f"Squash-merged PR #{pr_number} on {repo} after CI/CD passed."
+            msg = f"Squash-merged PR #{pr_number} on {target_repo} after CI/CD passed."
             final_status = "deploying"
             final_stage = "deploy"
             _get_executor(settings.max_worker_threads).submit(
                 _poll_main_deploy_until_done,
                 job_id,
                 token,
-                repo,
+                target_repo,
                 base_branch,
                 merge_sha,
                 store,

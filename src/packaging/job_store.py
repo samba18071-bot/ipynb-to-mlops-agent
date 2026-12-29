@@ -94,6 +94,7 @@ class JobStore:
                     ci_gate_active INTEGER NOT NULL DEFAULT 0,
                     owner_id TEXT NOT NULL DEFAULT 'local',
                     pipeline_mode TEXT NOT NULL DEFAULT 'mlops',
+                    target_repo TEXT,
                     created_at TEXT NOT NULL,
                     updated_at TEXT NOT NULL
                 )
@@ -179,6 +180,7 @@ class JobStore:
                     ("ci_gate_active", "INTEGER NOT NULL DEFAULT 0"),
                     ("owner_id", "TEXT NOT NULL DEFAULT 'local'"),
                     ("pipeline_mode", "TEXT NOT NULL DEFAULT 'mlops'"),
+                    ("target_repo", "TEXT"),
                 ]
                 for col_name, col_type in migrations:
                     if col_name not in existing_cols:
@@ -591,6 +593,7 @@ class JobStore:
         ci_summary: list[dict[str, str]] | None = None,
         ci_run_url: str | None = None,
         ci_gate_active: bool | None = None,
+        target_repo: str | None = None,
         append_log: str | None = None,
     ) -> None:
         validate_job_id(job_id)
@@ -609,6 +612,7 @@ class JobStore:
                 "branch_name = COALESCE(?, branch_name), head_sha = COALESCE(?, head_sha), "
                 "ci_status = ?, ci_summary_json = COALESCE(?, ci_summary_json), "
                 "ci_run_url = COALESCE(?, ci_run_url), ci_gate_active = COALESCE(?, ci_gate_active), "
+                "target_repo = COALESCE(?, target_repo), "
                 "updated_at = ? WHERE job_id = ?",
                 (
                     status,
@@ -622,6 +626,7 @@ class JobStore:
                     json.dumps(ci_summary) if ci_summary is not None else None,
                     ci_run_url,
                     (1 if ci_gate_active else 0) if ci_gate_active is not None else None,
+                    target_repo,
                     now,
                     job_id,
                 ),
@@ -652,6 +657,7 @@ class JobStore:
             "ci_gate_active": bool(row["ci_gate_active"]),
             "owner_id": row["owner_id"] if "owner_id" in keys else "local",
             "pipeline_mode": row["pipeline_mode"] if "pipeline_mode" in keys else "mlops",
+            "target_repo": row["target_repo"] if "target_repo" in keys else None,
             "created_at": row["created_at"],
             "updated_at": row["updated_at"],
         }

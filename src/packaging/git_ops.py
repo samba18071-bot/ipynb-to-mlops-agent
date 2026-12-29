@@ -9,6 +9,7 @@ import httpx
 from pydantic import SecretStr
 
 REPO_RE = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
+SAFE_REPO_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,99}$")
 BRANCH_RE = re.compile(r"^[A-Za-z0-9._/-]{1,100}$")
 
 
@@ -94,6 +95,75 @@ def verify_github_connection(
         base_branch=base_branch,
         login=login,
         can_push=can_push,
+    )
+
+
+def create_github_repository(
+    github_token: SecretStr | str,
+    repo_name: str,
+    private: bool = True,
+    description: str = "Generated MLOps/LLMOps service by ipynb-to-mlops-agent",
+) -> GitHubConnectionInfo:
+    """Create a new GitHub repository for a job (or reuse it if already owned & pushable)."""
+    import time
+
+    clean_name = repo_name.strip()
+    if not SAFE_REPO_NAME_RE.match(clean_name) or ".." in clean_name:
+        raise ValueError(
+            "Invalid repository name. Use letters, numbers, '.', '-', or '_' (no spaces or slashes)."
+        )
+
+    with httpx.Client(timeout=25.0, headers=_headers(github_token)) as client:
+        user_resp = client.get("https://api.github.com/user")
+        user_resp.raise_for_status()
+        login = str(user_resp.json()["login"])
+        full_repo = f"{login}/{clean_name}"
+
+        create_resp = client.post(
+            "https://api.github.com/user/repos",
+            json={
+                "name": clean_name,
+                "private": private,
+                "description": description[:200],
+                "auto_init": True,
+            },
+        )
+        if create_resp.status_code == 422:
+            repo_resp = client.get(f"https://api.github.com/repos/{full_repo}")
+            repo_resp.raise_for_status()
+            repo_data = repo_resp.json()
+            perms = repo_data.get("permissions") or {}
+            if not perms.get("push", False):
+                raise ValueError(f"Repository '{full_repo}' exists and is not writable by @{login}.")
+            default_branch = str(repo_data.get("default_branch") or "main")
+        else:
+            create_resp.raise_for_status()
+            repo_data = create_resp.json()
+            default_branch = str(repo_data.get("default_branch") or "main")
+
+        # Wait briefly for GitHub's initial auto_init commit to appear on default_branch
+        for _ in range(8):
+            ref_resp = client.get(
+                f"https://api.github.com/repos/{full_repo}/git/ref/heads/{quote(default_branch, safe='/')}"
+            )
+            if ref_resp.status_code == 200:
+                break
+            time.sleep(0.6)
+
+        # Best-effort: enable Actions write permission so GHCR publish works out of the box
+        try:
+            client.put(
+                f"https://api.github.com/repos/{full_repo}/actions/permissions/workflow",
+                json={"default_workflow_permissions": "write", "can_approve_pull_request_reviews": False},
+            )
+        except Exception:
+            pass
+
+    return GitHubConnectionInfo(
+        repo=full_repo,
+        base_branch=default_branch,
+        login=login,
+        can_push=True,
     )
 
 
