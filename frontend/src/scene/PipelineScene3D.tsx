@@ -212,20 +212,23 @@ function StageNodeMesh({
         <pointLight color={mainColor} intensity={3.2} distance={5.5} decay={2} />
       )}
 
-      {/* Subtle crisp floating label */}
-      {(showLabel || hovered || selected) && (
-        <Html
-          position={[0, isLoop ? -1.02 : -1.16, 0]}
-          center
-          zIndexRange={[5, 0]}
-          style={{ pointerEvents: 'none', userSelect: 'none' }}
-        >
-          <div className={`scene-label ${state}${selected ? ' selected' : ''}`}>
-            <span className="sl-dot" />
-            <span className="sl-name">{meta.label}</span>
-          </div>
-        </Html>
-      )}
+      {/* Always-mounted floating label (avoids React 19 / drei Html portal removeChild race) */}
+      <Html
+        position={[0, isLoop ? -1.02 : -1.16, 0]}
+        center
+        zIndexRange={[5, 0]}
+        style={{
+          pointerEvents: 'none',
+          userSelect: 'none',
+          opacity: showLabel || hovered || selected ? 1 : 0,
+          transition: 'opacity 180ms ease-out',
+        }}
+      >
+        <div className={`scene-label ${state}${selected ? ' selected' : ''}`}>
+          <span className="sl-dot" />
+          <span className="sl-name">{meta.label}</span>
+        </div>
+      </Html>
     </group>
   );
 }

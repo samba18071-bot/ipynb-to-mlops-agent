@@ -22,6 +22,7 @@ import {
   LlmModal,
   MonitoringModal,
 } from '@/components/Modals';
+import { PipelineProgressBar } from '@/components/PipelineProgressBar';
 import {
   StepBuildDock,
   StepDone,
@@ -604,6 +605,20 @@ export default function App() {
               );
             })}
           </nav>
+
+          <PipelineProgressBar
+            jobData={jobData}
+            stageStates={stageStates}
+            elapsed={elapsed}
+            enableSandbox={enableSandbox}
+            onSelectStage={(id) => {
+              setSelectedStage(id);
+              if (jobData) {
+                setHudHidden(false);
+                setCurrentStep(2);
+              }
+            }}
+          />
         </header>
 
         {!hudHidden && (

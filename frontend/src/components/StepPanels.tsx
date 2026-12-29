@@ -299,7 +299,10 @@ export function StepBuildDock({
           </div>
 
           <div className="progress-bar">
-            <div className="progress-fill" style={{ width: `${pct}%` }} />
+            <div
+              className={`progress-fill${status === 'running' || status === 'queued' ? ' shimmer' : status === 'failed' ? ' fail' : ''}`}
+              style={{ width: `${pct}%` }}
+            />
           </div>
 
           <div className="stage-strip">
