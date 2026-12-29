@@ -748,16 +748,20 @@ def _poll_ci_until_done(
     llm_client: LLMClient | None = None,
     settings: Settings | None = None,
     auto_debug: bool = False,
+    auto_merge_deploy: bool = False,
+    base_branch: str = "main",
+    pr_number: int | None = None,
     max_polls: int = 120,
     interval_seconds: float = 5.0,
 ) -> None:
     import time
 
     current_sha = head_sha
+    allowed_statuses = {"awaiting_ci", "ci_passed"} if auto_merge_deploy else {"awaiting_ci"}
     for _ in range(max_polls):
         time.sleep(interval_seconds)
         rec = store.get_job(job_id)
-        if rec is None or rec.get("status") != "awaiting_ci":
+        if rec is None or rec.get("status") not in allowed_statuses:
             return
         try:
             res = get_branch_ci_status(token, repo, branch_name, head_sha=current_sha)
@@ -780,6 +784,54 @@ def _poll_ci_until_done(
                 updated_hist = list(diff.debug_history)
                 updated_hist[-1] = {**updated_hist[-1], "resolved": True}
                 store.update_diff_report(job_id, diff.model_copy(update={"debug_history": updated_hist}))
+            effective_pr = pr_number or rec.get("pr_number")
+            if auto_merge_deploy and effective_pr:
+                try:
+                    merge_data = merge_pull_request(
+                        github_token=token,
+                        github_repo=repo,
+                        pr_number=int(effective_pr),
+                        commit_title=f"chore(mlops): auto-merge verified service for job {job_id}",
+                    )
+                    merge_sha = str(merge_data.get("sha") or "") or None
+                    store.update_ci_state(
+                        job_id=job_id,
+                        status="deploying",
+                        current_stage="deploy",
+                        ci_status="deploying",
+                        ci_summary=res.summary,
+                        ci_run_url=res.run_url,
+                        append_log=(
+                            f"deploy: auto-merged PR #{effective_pr} on {repo} after CI passed "
+                            "— tracking live cloud deployment"
+                        ),
+                    )
+                    _schedule_snapshot_sqlite(store, obj_store)
+                    _poll_main_deploy_until_done(
+                        job_id=job_id,
+                        token=token,
+                        repo=repo,
+                        base_branch=base_branch,
+                        merge_sha=merge_sha,
+                        store=store,
+                        obj_store=obj_store,
+                    )
+                    return
+                except Exception as exc:
+                    store.update_ci_state(
+                        job_id=job_id,
+                        status="ci_passed",
+                        current_stage="ci_passed",
+                        ci_status="passed",
+                        ci_summary=res.summary,
+                        ci_run_url=res.run_url,
+                        append_log=(
+                            f"ci_cd: PR checks passed; auto-merge could not complete "
+                            f"({type(exc).__name__}) — click Merge PR & Deploy"
+                        ),
+                    )
+                    _schedule_snapshot_sqlite(store, obj_store)
+                    return
             store.update_ci_state(
                 job_id=job_id,
                 status="ci_passed",
@@ -2202,6 +2254,9 @@ def deploy_job_to_github(
             llm_client,
             settings,
             payload.auto_debug,
+            payload.auto_merge_deploy,
+            target_base_branch,
+            result.pr_number,
         )
         return DeployResponse(
             job_id=job_id,
@@ -2212,7 +2267,14 @@ def deploy_job_to_github(
             head_sha=result.head_sha,
             ci_status="pending",
             target_repo=target_repo,
-            message=f"Opened PR #{result.pr_number} on {target_repo}. Download and completion locked until CI/CD passes.",
+            message=(
+                f"Opened PR #{result.pr_number} on {target_repo}. "
+                + (
+                    "Watching CI and auto-merging to deploy once checks pass."
+                    if payload.auto_merge_deploy
+                    else "Download and completion locked until CI/CD passes."
+                )
+            ),
         )
 
     store.update_ci_state(
@@ -2420,6 +2482,9 @@ def trigger_ci_auto_debug(
             llm_client,
             settings,
             False,
+            True,
+            "main",
+            rec.get("pr_number"),
         )
     return dbg
 

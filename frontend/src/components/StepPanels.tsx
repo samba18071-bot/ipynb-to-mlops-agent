@@ -601,6 +601,7 @@ export function StepRelease({
     title: string;
     gateOnCi: boolean;
     autoDebug: boolean;
+    autoMergeDeploy: boolean;
     syncCloud: boolean;
     createNewRepo: boolean;
     newRepoName: string;
@@ -615,6 +616,7 @@ export function StepRelease({
   const [title, setTitle] = useState(`chore(${jobData.pipeline_mode}): scaffold service for job ${jobData.job_id}`);
   const [gateOnCi, setGateOnCi] = useState(true);
   const [autoDebug, setAutoDebug] = useState(true);
+  const [autoMergeDeploy, setAutoMergeDeploy] = useState(true);
   const [syncCloud, setSyncCloud] = useState(false);
   const [createNewRepo, setCreateNewRepo] = useState(false);
   const [newRepoName, setNewRepoName] = useState(`mlops-service-${jobData.job_id}`);
@@ -736,6 +738,10 @@ export function StepRelease({
                 <input type="checkbox" checked={autoDebug} onChange={(e) => setAutoDebug(e.target.checked)} />
                 Auto-debug failing CI checks
               </label>
+              <label className="check-row" style={{ marginBottom: 2 }}>
+                <input type="checkbox" checked={autoMergeDeploy} onChange={(e) => setAutoMergeDeploy(e.target.checked)} />
+                Auto-merge &amp; deploy once CI passes
+              </label>
               <label className="check-row" style={{ marginBottom: 4 }}>
                 <input type="checkbox" checked={syncCloud} onChange={(e) => setSyncCloud(e.target.checked)} />
                 Sync linked cloud OIDC config
@@ -754,6 +760,7 @@ export function StepRelease({
                     title,
                     gateOnCi,
                     autoDebug,
+                    autoMergeDeploy,
                     syncCloud,
                     createNewRepo,
                     newRepoName,

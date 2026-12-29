@@ -462,6 +462,7 @@ export default function App() {
     title: string;
     gateOnCi: boolean;
     autoDebug: boolean;
+    autoMergeDeploy: boolean;
     syncCloud: boolean;
     createNewRepo: boolean;
     newRepoName: string;
@@ -478,6 +479,7 @@ export default function App() {
           pr_title: opts.title,
           gate_on_ci: opts.gateOnCi,
           auto_debug: opts.autoDebug,
+          auto_merge_deploy: opts.autoMergeDeploy,
           sync_cloud_config: opts.syncCloud,
           create_new_repo: opts.createNewRepo,
           new_repo_name: opts.createNewRepo ? opts.newRepoName.trim() : undefined,

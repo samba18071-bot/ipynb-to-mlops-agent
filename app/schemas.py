@@ -116,6 +116,7 @@ class DeployRequest(BaseModel):
     pr_title: str | None = None
     gate_on_ci: bool = True
     auto_debug: bool = True
+    auto_merge_deploy: bool = True
     sync_cloud_config: bool = False
     create_new_repo: bool = False
     new_repo_name: str | None = None

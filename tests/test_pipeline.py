@@ -2373,3 +2373,58 @@ def test_deploy_creates_new_repo_and_routes_ci_status_to_it(tmp_path: Path) -> N
             assert any("repos/acme/brand-new-svc/actions/runs" in u for u in seen_urls)
     finally:
         app.dependency_overrides.clear()
+
+
+def test_poll_ci_auto_merges_and_chains_to_deployed(tmp_path: Path) -> None:
+    from app.main import _poll_ci_until_done
+    from src.packaging.git_ops import CIStatusResult
+    from src.packaging.job_store import JobStore
+
+    store = JobStore(tmp_path / "jobs.db")
+    store.create_job("am01", "nb.ipynb", status="awaiting_ci", owner_id="u1")
+    store.update_ci_state(
+        job_id="am01",
+        status="awaiting_ci",
+        current_stage="ci_cd",
+        ci_status="pending",
+        pr_number=5,
+        branch_name="mlops/job-am01",
+        head_sha="sha1",
+        target_repo="acme/new-repo",
+    )
+
+    merge_calls: list[tuple[str, int]] = []
+
+    def fake_status(token, repo, branch, head_sha=None, event=None):
+        if event == "push":
+            return CIStatusResult(ci_status="passed", summary=[{"name": "deploy", "status": "completed", "conclusion": "success"}], run_url="https://example/run/2")
+        return CIStatusResult(ci_status="passed", summary=[{"name": "docker-sandbox", "status": "completed", "conclusion": "success"}], run_url="https://example/run/1")
+
+    def fake_merge(github_token, github_repo, pr_number, commit_title=None):
+        merge_calls.append((github_repo, pr_number))
+        return {"sha": "mergesha999"}
+
+    with (
+        patch("app.main.get_branch_ci_status", side_effect=fake_status),
+        patch("app.main.merge_pull_request", side_effect=fake_merge),
+    ):
+        _poll_ci_until_done(
+            job_id="am01",
+            token="ghp_test",
+            repo="acme/new-repo",
+            branch_name="mlops/job-am01",
+            head_sha="sha1",
+            store=store,
+            auto_debug=False,
+            auto_merge_deploy=True,
+            base_branch="main",
+            pr_number=5,
+            max_polls=2,
+            interval_seconds=0.0,
+        )
+
+    assert merge_calls == [("acme/new-repo", 5)]
+    rec = store.get_job("am01")
+    assert rec is not None
+    assert rec["status"] == "deployed"
+    assert rec["ci_status"] == "passed"
