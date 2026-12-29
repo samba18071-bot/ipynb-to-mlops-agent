@@ -44,6 +44,8 @@ from app.schemas import (
 )
 from src.agent.debugger import debug_project_files
 from src.agent.graph import build_pipeline_graph, get_pipeline_mermaid
+from src.agent.llmops_graph import build_llmops_graph, get_llmops_mermaid
+from src.agent.llmops_judge import judge_generated_llmops_project
 from src.agent.llm_client import LLMClient, OpenAICompatibleLLMClient, get_llm_client
 from src.auth import (
     SESSION_COOKIE_NAME,
@@ -82,6 +84,8 @@ STATIC_DIR = Path(__file__).resolve().parent / "static"
 APP_NAME_RE = re.compile(r"^[a-zA-Z0-9][a-zA-Z0-9_-]{0,48}$")
 ALLOWED_DEPLOY_TARGETS = {"azure", "aws", "ghcr"}
 ALLOWED_EXTENSIONS = (".ipynb", ".pkl", ".zip")
+ALLOWED_LLMOPS_EXTENSIONS = (".ipynb", ".py", ".zip", ".pkl")
+ALLOWED_PIPELINE_MODES = {"mlops", "llmops"}
 TERMINAL_STATUSES = {
     "completed",
     "completed_with_warnings",
@@ -303,7 +307,10 @@ def _assert_job_access(record: dict[str, Any], principal: TenantPrincipal) -> No
 
 
 def get_llm_dependency(settings: Settings = Depends(get_settings)) -> LLMClient:
-    return get_llm_client(settings)
+    client = get_llm_client(settings)
+    if isinstance(client, OpenAICompatibleLLMClient):
+        client._metrics_callback = _metrics.record_llm_call
+    return client
 
 
 def _resolve_llm_client(
@@ -322,7 +329,9 @@ def _resolve_llm_client(
             model=byok["model"],
             base_url=byok["base_url"],
             max_tokens=settings.llm_max_tokens,
+            metrics_callback=_metrics.record_llm_call,
         )
+    fallback_client._metrics_callback = _metrics.record_llm_call
     return fallback_client
 
 
@@ -363,8 +372,12 @@ def _run_pipeline_job(
     llm_client: LLMClient,
     store: JobStore,
     obj_store: ObjectStore | None = None,
+    pipeline_mode: str = "mlops",
 ) -> dict[str, Any]:
-    """Execute the LangGraph pipeline while streaming live node updates into SQLite/Postgres."""
+    """Execute either the MLOps or LLMOps LangGraph pipeline while streaming live node updates."""
+    import time
+
+    started = time.perf_counter()
     initial_state = {
         "job_id": job_id,
         "notebook_name": notebook_name,
@@ -378,9 +391,13 @@ def _run_pipeline_job(
         "sandbox_image": settings.sandbox_image,
         "sandbox_timeout_seconds": settings.sandbox_timeout_seconds,
     }
-    graph = build_pipeline_graph(llm_client=llm_client)
+    graph = (
+        build_llmops_graph(llm_client=llm_client)
+        if pipeline_mode == "llmops"
+        else build_pipeline_graph(llm_client=llm_client)
+    )
     merged_state: dict[str, Any] = dict(initial_state)
-    store.update_stage(job_id, "ingest", ["queued: pipeline worker started"], status="running")
+    store.update_stage(job_id, "ingest", [f"queued: {pipeline_mode.upper()} worker started"], status="running")
 
     try:
         for update in graph.stream(initial_state, stream_mode="updates"):
@@ -419,6 +436,12 @@ def _run_pipeline_job(
                     log_json_event("artifact_upload_error", job_id=job_id, error=type(exc).__name__)
             _snapshot_sqlite_to_object_store(store, obj_store)
         _metrics.record_job_status(merged_state["status"])
+        _metrics.record_pipeline_run(
+            pipeline_mode,
+            merged_state["status"],
+            judge_score=diff_report.judge_score,
+            duration_s=time.perf_counter() - started,
+        )
         return merged_state
     except Exception as exc:
         safe_msg = (
@@ -431,7 +454,8 @@ def _run_pipeline_job(
         store.fail_job(job_id, safe_msg, stage_logs=logs)
         _snapshot_sqlite_to_object_store(store, obj_store)
         _metrics.record_job_status("failed")
-        log_json_event("job_failed", job_id=job_id, error=safe_msg)
+        _metrics.record_pipeline_run(pipeline_mode, "failed", duration_s=time.perf_counter() - started)
+        log_json_event("job_failed", job_id=job_id, mode=pipeline_mode, error=safe_msg)
         raise
 
 
@@ -474,11 +498,25 @@ def _run_ci_auto_debug(
             continue
 
     job_name, fail_log = fetch_failed_ci_logs(token, repo, branch_name, head_sha=head_sha)
+    is_llmops = rec.get("pipeline_mode") == "llmops"
+    if is_llmops:
+        from src.agent.llmops_graph import LLMOPS_REQUIRED_PY
+        req_files: tuple[str, ...] | None = LLMOPS_REQUIRED_PY
+    else:
+        req_files = None
     result = debug_project_files(
         failure_output=fail_log,
         files=files,
         llm_client=llm_client,
+        required_files=req_files,
     )
+    if is_llmops:
+        from src.agent.debugger import infer_fallback_ir
+        v = judge_generated_llmops_project(infer_fallback_ir(result.updated_files), result.updated_files)
+        result.judge_approved = v.approved
+        result.judge_score = v.score
+        result.judge_feedback = v.feedback
+        result.judge_checks = v.checks
     attempt_num = diff.debug_attempts + 1
     entry: dict[str, object] = {
         "attempt": attempt_num,
@@ -769,6 +807,29 @@ def metrics() -> PlainTextResponse:
     )
 
 
+@app.get("/api/v1/monitoring/summary")
+def monitoring_summary(
+    principal: TenantPrincipal | None = Depends(get_optional_principal),
+    store: JobStore = Depends(get_job_store),
+) -> dict[str, Any]:
+    """Return live MLOps & LLMOps monitoring summary (safe metadata only, never prompt text or secrets)."""
+    data = _metrics.get_monitoring_summary()
+    if principal is not None:
+        owner_filter = None if principal.is_admin else principal.tenant_id
+        jobs = store.list_jobs(limit=200, owner_id=owner_filter)
+        mlops_jobs = [j for j in jobs if j.get("pipeline_mode", "mlops") == "mlops"]
+        llmops_jobs = [j for j in jobs if j.get("pipeline_mode") == "llmops"]
+        data["persisted_jobs"] = {
+            "mlops_total": len(mlops_jobs),
+            "llmops_total": len(llmops_jobs),
+            "mlops_deployed": sum(1 for j in mlops_jobs if j.get("status") == "deployed"),
+            "llmops_deployed": sum(1 for j in llmops_jobs if j.get("status") == "deployed"),
+        }
+    else:
+        data["persisted_jobs"] = {"mlops_total": 0, "llmops_total": 0, "mlops_deployed": 0, "llmops_deployed": 0}
+    return data
+
+
 @app.post("/api/v1/auth/register", response_model=AuthSessionResponse)
 def auth_register(
     payload: AuthRegisterRequest,
@@ -1017,9 +1078,11 @@ def disconnect_github(
 
 
 @app.get("/api/v1/pipeline/graph")
-def pipeline_graph() -> dict[str, str]:
-    """Return the compiled LangGraph Mermaid flowchart."""
-    return {"mermaid": get_pipeline_mermaid()}
+def pipeline_graph(mode: str = Query(default="mlops")) -> dict[str, str]:
+    """Return the compiled LangGraph Mermaid flowchart for mlops or llmops."""
+    if mode.lower() == "llmops":
+        return {"mermaid": get_llmops_mermaid(), "mode": "llmops"}
+    return {"mermaid": get_pipeline_mermaid(), "mode": "mlops"}
 
 
 @app.post("/api/v1/pipeline/upload", response_model=UploadResponse)
@@ -1028,6 +1091,7 @@ async def upload_notebook(
     file: UploadFile = File(...),
     sync: bool = Query(default=False, description="Set true to block until completion (200 OK)."),
     app_name: str = Form(default="mlops-service"),
+    pipeline_mode: str = Form(default="mlops"),
     deploy_targets: str = Form(default="azure,ghcr"),
     enable_sandbox: bool | None = Form(default=None),
     principal: TenantPrincipal = Depends(get_current_principal),
@@ -1039,10 +1103,14 @@ async def upload_notebook(
     _enforce_rate_limit(
         _upload_limiter, f"upload:{principal.tenant_id}", settings.upload_rate_limit_per_min
     )
-    if not file.filename or not file.filename.lower().endswith(ALLOWED_EXTENSIONS):
+    mode = (pipeline_mode or "mlops").strip().lower()
+    if mode not in ALLOWED_PIPELINE_MODES:
+        raise HTTPException(status_code=400, detail="pipeline_mode must be 'mlops' or 'llmops'.")
+    allowed_exts = ALLOWED_LLMOPS_EXTENSIONS if mode == "llmops" else ALLOWED_EXTENSIONS
+    if not file.filename or not file.filename.lower().endswith(allowed_exts):
         raise HTTPException(
             status_code=400,
-            detail="Only .ipynb, .pkl, and .zip files are supported.",
+            detail=f"Unsupported file type for {mode.upper()}. Allowed: {', '.join(allowed_exts)}.",
         )
     if not APP_NAME_RE.match(app_name):
         raise HTTPException(
@@ -1078,6 +1146,8 @@ async def upload_notebook(
         elif lower_name.endswith(".zip"):
             parse_project_zip_bytes(raw_bytes, filename=file.filename)
             input_type = "zip"
+        elif lower_name.endswith(".py") and mode == "llmops":
+            input_type = "py"
         else:
             parse_notebook_bytes(raw_bytes, filename=file.filename)
             input_type = "ipynb"
@@ -1091,6 +1161,7 @@ async def upload_notebook(
         notebook_name=file.filename,
         status="queued",
         owner_id=principal.tenant_id,
+        pipeline_mode=mode,
     )
     _snapshot_sqlite_to_object_store(store, obj_store)
     _metrics.record_upload(input_type)
@@ -1108,6 +1179,7 @@ async def upload_notebook(
                 llm_client=llm_client,
                 store=store,
                 obj_store=obj_store,
+                pipeline_mode=mode,
             )
         except NotebookIngestionError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
@@ -1122,6 +1194,7 @@ async def upload_notebook(
         return UploadResponse(
             job_id=job_id,
             status=final_state["status"],
+            pipeline_mode=mode,
             generated_files=sorted(
                 set(final_state["files"].keys())
                 | set(final_state.get("binary_files", {}).keys())
@@ -1138,6 +1211,7 @@ async def upload_notebook(
                 "notebook_name": file.filename,
                 "input_object_key": input_key,
                 "app_name": app_name,
+                "pipeline_mode": mode,
                 "deploy_targets": parsed_targets,
                 "max_repair_retries": settings.max_repair_retries,
                 "enable_sandbox_verify": use_sandbox,
@@ -1150,6 +1224,7 @@ async def upload_notebook(
         return UploadResponse(
             job_id=job_id,
             status="queued",
+            pipeline_mode=mode,
             message="Enqueued on durable Redis worker queue.",
         )
 
@@ -1168,6 +1243,7 @@ async def upload_notebook(
                 llm_client=llm_client,
                 store=store,
                 obj_store=obj_store,
+                pipeline_mode=mode,
             )
         except Exception:
             return
@@ -1177,7 +1253,8 @@ async def upload_notebook(
     return UploadResponse(
         job_id=job_id,
         status="queued",
-        message="Pipeline job accepted. Poll /jobs/{job_id} or stream /jobs/{job_id}/events.",
+        pipeline_mode=mode,
+        message=f"{mode.upper()} job accepted. Poll /jobs/{{job_id}} or stream /jobs/{{job_id}}/events.",
     )
 
 
@@ -1199,6 +1276,7 @@ def list_jobs(
             JobSummary(
                 job_id=rec["job_id"],
                 notebook_name=rec["notebook_name"],
+                pipeline_mode=rec.get("pipeline_mode", "mlops"),
                 status=rec["status"],
                 current_stage=rec["current_stage"],
                 updated_at=rec["updated_at"],
@@ -1259,6 +1337,7 @@ def get_job_status(
                 pass
         return JobStatusResponse(
             job_id=job_id,
+            pipeline_mode=record.get("pipeline_mode", "mlops"),
             status=record["status"],
             current_stage=record["current_stage"],
             notebook_name=record["notebook_name"],

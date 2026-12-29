@@ -5,6 +5,7 @@ from typing import Any
 
 from src.agent.graph import build_pipeline_graph
 from src.agent.llm_client import LLMClient, get_llm_client
+from src.agent.llmops_graph import build_llmops_graph
 from src.config import get_settings
 from src.observability import log_json_event
 from src.packaging.job_store import JobStore
@@ -38,22 +39,28 @@ def process_queued_job(
         store.fail_job(job_id, msg)
         raise FileNotFoundError(msg)
 
+    mode = str(payload.get("pipeline_mode", "mlops")).lower()
     initial_state = {
         "job_id": job_id,
         "notebook_name": notebook_name,
         "raw_bytes": raw_bytes,
-        "app_name": str(payload.get("app_name", "mlops-service")),
+        "app_name": str(payload.get("app_name", "llmops-service" if mode == "llmops" else "mlops-service")),
         "deploy_targets": list(payload.get("deploy_targets", ["azure", "ghcr"])),
         "max_repair_retries": int(payload.get("max_repair_retries", 3)),
+        "max_debug_retries": int(payload.get("max_debug_retries", 2)),
         "workspaces_dir": str(workspaces_dir),
         "enable_sandbox_verify": bool(payload.get("enable_sandbox_verify", False)),
         "sandbox_image": str(payload.get("sandbox_image", "stock-price-mlops-service:verify")),
         "sandbox_timeout_seconds": int(payload.get("sandbox_timeout_seconds", 60)),
     }
 
-    graph = build_pipeline_graph(llm_client=llm_client)
+    graph = (
+        build_llmops_graph(llm_client=llm_client)
+        if mode == "llmops"
+        else build_pipeline_graph(llm_client=llm_client)
+    )
     merged: dict[str, Any] = dict(initial_state)
-    store.update_stage(job_id, "ingest", ["worker: dequeued job from Redis"], status="running")
+    store.update_stage(job_id, "ingest", [f"worker: dequeued {mode.upper()} job from Redis"], status="running")
 
     try:
         for update in graph.stream(initial_state, stream_mode="updates"):

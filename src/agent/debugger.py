@@ -184,6 +184,7 @@ def debug_project_files(
     llm_client: LLMClient,
     ir: NotebookIR | None = None,
     infra_files: dict[str, str] | None = None,
+    required_files: tuple[str, ...] | None = None,
 ) -> DebugAttemptResult:
     """Diagnose a runtime/CI failure, request a minimal LLM patch, and re-run validate + judge."""
     known_files = set(files.keys())
@@ -205,7 +206,7 @@ def debug_project_files(
     patched_paths = sorted(k for k, v in py_patch.items() if files.get(k) != v)
 
     effective_ir = ir or infer_fallback_ir(updated_files)
-    val_errors = validate_generated_project(updated_files)
+    val_errors = validate_generated_project(updated_files, required_files=required_files)
     verdict = judge_generated_project(effective_ir, updated_files)
 
     return DebugAttemptResult(

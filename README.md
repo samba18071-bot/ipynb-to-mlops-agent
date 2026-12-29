@@ -7,6 +7,14 @@ FastAPI control plane orchestrated with **LangGraph** that ingests a Jupyter Not
 - **Hosted Cloud (Azure Container Apps — live):** https://ipynb-to-mlops-agent-app.politestone-56ec275d.centralindia.azurecontainerapps.io (`AUTH_MODE=required`, BYOK LLM keys, Azure Blob persistence).
 - **Self-Hosted (Your Mac / Linux / VPS / On-Prem):** Run your own isolated instance via `./scripts/self-host.sh` (supports SQLite simple mode, `--full` PostgreSQL + Redis + worker, `--team` auth, `--tls <domain>` Caddy HTTPS, and `--ollama <model>` fully offline). See [docs/SELF_HOSTING.md](docs/SELF_HOSTING.md).
 
+## Dual Pipelines: MLOps & LLMOps + Monitoring
+
+Select **`mlops`** or **`llmops`** right in Step 1 (or via `pipeline_mode` form field on `POST /api/v1/pipeline/upload`). Each pipeline uses its own LangGraph workflow, 14-check Judge, deterministic templates, and Prometheus monitoring stack:
+
+- **MLOps Pipeline (`.ipynb`, `.pkl`, `.zip`):** FastAPI + MLflow 2.x/3.x + DVC + `src/monitoring.py` (prediction latency, error rate & z-score drift alerts) + `monitoring/prometheus.yml` + `monitoring/alerts.yml` + OIDC CI/CD.
+- **LLMOps Pipeline (`.ipynb`, `.py`, `.zip`):** FastAPI (`/health`, `/chat`, `/metrics`, `/monitor`) + **Prompt Registry** (`prompts/registry.yaml`) + **Safety Guardrails** (`src/guardrails.py`: injection block + PII redaction) + **LLM Observability** (`src/llm_observability.py`: tokens, latency, USD cost, JSONL traces) + **Offline Eval Gate** (`evals/eval_suite.py` executed in CI before deploy!) + `monitoring/prometheus.yml` + `monitoring/alerts.yml` (`HighLLMErrorRate`, `HighLLMLatency`, `LLMCostSpike`).
+- **Control-Plane Live Monitoring:** Click **Monitoring** in the top bar (backed by `GET /api/v1/monitoring/summary` and Prometheus `GET /metrics`) for side-by-side MLOps & LLMOps run health, token usage bar, latency, estimated spend, and recent call metadata traces (zero prompt/secret text logged).
+
 ## Architecture (LangGraph)
 
 `START -> ingest -> refactor -> validate <-> repair -> judge <-> repair -> sandbox <-> debug -> package -> END`

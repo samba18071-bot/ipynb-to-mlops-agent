@@ -1,7 +1,7 @@
 import json
 import re
 import time
-from typing import Protocol
+from typing import Callable, Protocol
 
 import httpx
 from pydantic import SecretStr
@@ -41,6 +41,7 @@ class OpenAICompatibleLLMClient:
         base_url: str = "https://api.openai.com/v1",
         max_tokens: int = 8192,
         timeout: float = 90.0,
+        metrics_callback: Callable[..., None] | None = None,
     ) -> None:
         raw_key = (
             api_key.get_secret_value()
@@ -52,6 +53,7 @@ class OpenAICompatibleLLMClient:
         self._base_url = base_url.rstrip("/")
         self._max_tokens = max_tokens
         self._timeout = timeout
+        self._metrics_callback = metrics_callback
 
     @property
     def is_configured(self) -> bool:
@@ -78,6 +80,7 @@ class OpenAICompatibleLLMClient:
             ],
         }
 
+        start_t = time.perf_counter()
         try:
             with httpx.Client(timeout=self._timeout) as client:
                 response: httpx.Response | None = None
@@ -100,6 +103,14 @@ class OpenAICompatibleLLMClient:
                 assert response is not None
                 data = response.json()
         except httpx.HTTPStatusError as exc:
+            if self._metrics_callback is not None:
+                self._metrics_callback(
+                    model=self._model,
+                    prompt_tokens=max(1, (len(system_prompt) + len(user_prompt)) // 4),
+                    completion_tokens=0,
+                    latency_ms=(time.perf_counter() - start_t) * 1000,
+                    ok=False,
+                )
             status_code = exc.response.status_code
             hint = ""
             if status_code == 401:
@@ -112,12 +123,32 @@ class OpenAICompatibleLLMClient:
                 f"LLM provider returned HTTP {status_code}.{hint}"
             ) from exc
         except httpx.HTTPError as exc:
+            if self._metrics_callback is not None:
+                self._metrics_callback(
+                    model=self._model,
+                    prompt_tokens=max(1, (len(system_prompt) + len(user_prompt)) // 4),
+                    completion_tokens=0,
+                    latency_ms=(time.perf_counter() - start_t) * 1000,
+                    ok=False,
+                )
             raise RuntimeError(f"LLM provider request failed: {type(exc).__name__}") from exc
 
         try:
             content = data["choices"][0]["message"]["content"]
         except (KeyError, IndexError, TypeError) as exc:
             raise ValueError("LLM response did not contain choices[0].message.content.") from exc
+
+        if self._metrics_callback is not None:
+            usage = data.get("usage") or {}
+            p_tok = int(usage.get("prompt_tokens") or max(1, (len(system_prompt) + len(user_prompt)) // 4))
+            c_tok = int(usage.get("completion_tokens") or max(1, len(content) // 4))
+            self._metrics_callback(
+                model=self._model,
+                prompt_tokens=p_tok,
+                completion_tokens=c_tok,
+                latency_ms=(time.perf_counter() - start_t) * 1000,
+                ok=True,
+            )
 
         return _parse_json_object(content)
 

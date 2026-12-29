@@ -34,6 +34,7 @@ class NotebookIR(BaseModel):
 
 class DiffReport(BaseModel):
     job_id: str
+    pipeline_mode: str = "mlops"
     removed_magics: list[str] = Field(default_factory=list)
     rewritten_paths: dict[str, str] = Field(default_factory=dict)
     inferred_dependencies: list[str] = Field(default_factory=list)
@@ -54,6 +55,7 @@ class DiffReport(BaseModel):
 class UploadResponse(BaseModel):
     job_id: str
     status: str
+    pipeline_mode: str = "mlops"
     generated_files: list[str] = Field(default_factory=list)
     diff_report: DiffReport | None = None
     message: str | None = None
@@ -62,6 +64,7 @@ class UploadResponse(BaseModel):
 class JobSummary(BaseModel):
     job_id: str
     notebook_name: str
+    pipeline_mode: str = "mlops"
     status: str
     current_stage: str
     updated_at: str
@@ -72,6 +75,7 @@ class JobSummary(BaseModel):
 
 class JobStatusResponse(BaseModel):
     job_id: str
+    pipeline_mode: str = "mlops"
     status: str
     current_stage: str = "done"
     notebook_name: str | None = None

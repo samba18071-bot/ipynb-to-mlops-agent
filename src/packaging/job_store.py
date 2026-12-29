@@ -91,6 +91,7 @@ class JobStore:
                     ci_run_url TEXT,
                     ci_gate_active INTEGER NOT NULL DEFAULT 0,
                     owner_id TEXT NOT NULL DEFAULT 'local',
+                    pipeline_mode TEXT NOT NULL DEFAULT 'mlops',
                     created_at TEXT NOT NULL,
                     updated_at TEXT NOT NULL
                 )
@@ -134,6 +135,7 @@ class JobStore:
                     ("ci_run_url", "TEXT"),
                     ("ci_gate_active", "INTEGER NOT NULL DEFAULT 0"),
                     ("owner_id", "TEXT NOT NULL DEFAULT 'local'"),
+                    ("pipeline_mode", "TEXT NOT NULL DEFAULT 'mlops'"),
                 ]
                 for col_name, col_type in migrations:
                     if col_name not in existing_cols:
@@ -257,6 +259,7 @@ class JobStore:
         notebook_name: str,
         status: str = "queued",
         owner_id: str = "local",
+        pipeline_mode: str = "mlops",
     ) -> None:
         validate_job_id(job_id)
         now = _utc_now()
@@ -265,9 +268,9 @@ class JobStore:
             self._exec(
                 conn,
                 f"INSERT INTO jobs (job_id, notebook_name, status, current_stage, "
-                f"stage_logs_json, warnings_json, generated_files_json, owner_id, created_at, updated_at) "
-                f"VALUES ({p}, {p}, {p}, {p}, '[]', '[]', '[]', {p}, {p}, {p})",
-                (job_id, notebook_name, status, status, owner_id, now, now),
+                f"stage_logs_json, warnings_json, generated_files_json, owner_id, pipeline_mode, created_at, updated_at) "
+                f"VALUES ({p}, {p}, {p}, {p}, '[]', '[]', '[]', {p}, {p}, {p}, {p})",
+                (job_id, notebook_name, status, status, owner_id, pipeline_mode, now, now),
             )
             conn.commit()
 
@@ -464,6 +467,7 @@ class JobStore:
             "ci_run_url": row["ci_run_url"],
             "ci_gate_active": bool(row["ci_gate_active"]),
             "owner_id": row["owner_id"] if "owner_id" in keys else "local",
+            "pipeline_mode": row["pipeline_mode"] if "pipeline_mode" in keys else "mlops",
             "created_at": row["created_at"],
             "updated_at": row["updated_at"],
         }

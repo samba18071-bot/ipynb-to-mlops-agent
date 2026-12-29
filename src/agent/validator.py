@@ -113,7 +113,10 @@ def validate_python_file(path: str, content: str) -> list[str]:
     return errors
 
 
-def validate_generated_project(files: dict[str, str]) -> list[str]:
+def validate_generated_project(
+    files: dict[str, str],
+    required_files: tuple[str, ...] | None = None,
+) -> list[str]:
     """Validate path safety, required files, AST syntax, and lint rules across the generated repo."""
     errors: list[str] = []
 
@@ -121,7 +124,7 @@ def validate_generated_project(files: dict[str, str]) -> list[str]:
         if not is_safe_relative_path(path):
             errors.append(f"Unsafe relative path in generated output: {path}")
 
-    for req_path in REQUIRED_PYTHON_FILES:
+    for req_path in (required_files if required_files is not None else REQUIRED_PYTHON_FILES):
         if req_path not in files:
             errors.append(f"Missing required generated file: {req_path}")
 

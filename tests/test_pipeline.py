@@ -1633,3 +1633,200 @@ def test_github_ci_auto_debug_endpoint_and_branch_guard(tmp_path: Path) -> None:
             assert dbg2.status_code == 409
     finally:
         app.dependency_overrides.clear()
+
+
+class _MockLLMOpsClient:
+    def generate_json(self, system_prompt: str, user_prompt: str) -> dict[str, str]:
+        return {
+            "src/llm_app.py": (
+                "import os\n"
+                "from pathlib import Path\n"
+                "import yaml\n"
+                "from src.guardrails import validate_input, validate_output\n"
+                "from src.llm_observability import telemetry\n\n"
+                "def load_prompt(name: str = 'default_assistant') -> dict:\n"
+                "    data = yaml.safe_load(Path('prompts/registry.yaml').read_text(encoding='utf-8'))\n"
+                "    return data['prompts'][name]\n\n"
+                "def run_chat(user_message: str) -> dict:\n"
+                "    g = validate_input(user_message)\n"
+                "    if not g.allowed:\n"
+                "        return {'blocked': True, 'flags': g.flags, 'reply': ''}\n"
+                "    p = load_prompt()\n"
+                "    model = os.getenv(p.get('model_env', 'LLM_MODEL'), 'gpt-4o-mini')\n"
+                "    out = validate_output('Echo: ' + g.sanitized_text)\n"
+                "    telemetry.record('default_assistant', p['version'], model, 20, 12, 18.5, ok=True)\n"
+                "    return {'blocked': False, 'flags': g.flags, 'reply': out.sanitized_text}\n"
+            ),
+            "app/main.py": (
+                "from contextlib import asynccontextmanager\n"
+                "from fastapi import FastAPI\n"
+                "from fastapi.responses import PlainTextResponse\n"
+                "from pydantic import BaseModel, Field\n"
+                "from src.llm_app import run_chat\n"
+                "from src.llm_observability import telemetry\n\n"
+                "class ChatRequest(BaseModel):\n"
+                "    message: str = Field(..., min_length=1, max_length=4000)\n\n"
+                "class ChatResponse(BaseModel):\n"
+                "    blocked: bool\n"
+                "    reply: str\n\n"
+                "@asynccontextmanager\n"
+                "async def lifespan(app: FastAPI):\n"
+                "    yield\n\n"
+                "app = FastAPI(lifespan=lifespan)\n\n"
+                "@app.get('/health')\n"
+                "def health():\n"
+                "    return {'status': 'ok'}\n\n"
+                "@app.get('/metrics', response_class=PlainTextResponse)\n"
+                "def metrics():\n"
+                "    return PlainTextResponse(telemetry.render_prometheus())\n\n"
+                "@app.get('/monitor')\n"
+                "def monitor():\n"
+                "    return telemetry.summary()\n\n"
+                "@app.post('/chat', response_model=ChatResponse)\n"
+                "def chat(req: ChatRequest):\n"
+                "    res = run_chat(req.message)\n"
+                "    return ChatResponse(blocked=res['blocked'], reply=res['reply'])\n"
+            ),
+            "tests/test_smoke.py": (
+                "from fastapi.testclient import TestClient\n"
+                "from app.main import app\n\n"
+                "def test_health_and_monitor():\n"
+                "    c = TestClient(app)\n"
+                "    assert c.get('/health').status_code == 200\n"
+                "    assert c.get('/metrics').status_code == 200\n"
+                "    assert c.get('/monitor').status_code == 200\n"
+                "    assert c.post('/chat', json={}).status_code == 422\n"
+            ),
+        }
+
+
+def test_llmops_pipeline_end_to_end_and_eval_suite(tmp_path: Path) -> None:
+    import subprocess
+    import sys
+
+    test_settings = Settings(
+        workspaces_dir=tmp_path / "workspaces",
+        jobs_db_path=tmp_path / "workspaces" / "jobs.db",
+    )
+    app.dependency_overrides[get_settings] = lambda: test_settings
+    app.dependency_overrides[get_llm_dependency] = lambda: _MockLLMOpsClient()
+    try:
+        with TestClient(app) as client:
+            g = client.get("/api/v1/pipeline/graph?mode=llmops")
+            assert g.status_code == 200
+            assert g.json()["mode"] == "llmops"
+            assert "debug" in g.json()["mermaid"]
+
+            py_agent = b"def ask(q: str) -> str:\n    return 'answer: ' + q\n"
+            resp = client.post(
+                "/api/v1/pipeline/upload?sync=true",
+                files={"file": ("rag_agent.py", py_agent, "text/x-python")},
+                data={"pipeline_mode": "llmops", "app_name": "rag-svc", "deploy_targets": "ghcr,azure"},
+            )
+            assert resp.status_code == 200
+            body = resp.json()
+            assert body["pipeline_mode"] == "llmops"
+            assert body["status"] == "completed"
+            dr = body["diff_report"]
+            assert dr["pipeline_mode"] == "llmops"
+            assert dr["judge_approved"] is True
+            assert dr["judge_score"] == 1.0
+            assert len(dr["judge_checks"]) == 14
+            assert all(c["passed"] is True for c in dr["judge_checks"])
+
+            for expected in (
+                "prompts/registry.yaml",
+                "evals/eval_suite.py",
+                "src/guardrails.py",
+                "src/llm_observability.py",
+                "monitoring/prometheus.yml",
+                "monitoring/alerts.yml",
+                ".github/workflows/ci-cd.yml",
+            ):
+                assert expected in body["generated_files"]
+
+            repo_dir = test_settings.workspaces_dir / body["job_id"] / "repo"
+            cicd = (repo_dir / ".github/workflows/ci-cd.yml").read_text(encoding="utf-8")
+            assert "evals/eval_suite.py" in cicd
+            eval_proc = subprocess.run(
+                [sys.executable, str(repo_dir / "evals/eval_suite.py")],
+                cwd=str(repo_dir),
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            assert eval_proc.returncode == 0, eval_proc.stderr + eval_proc.stdout
+            assert '"score": 1.0' in eval_proc.stdout
+
+            job_info = client.get(f"/api/v1/pipeline/jobs/{body['job_id']}").json()
+            assert job_info["pipeline_mode"] == "llmops"
+    finally:
+        app.dependency_overrides.clear()
+
+
+def test_mlops_generated_monitoring_and_drift_detection(tmp_path: Path) -> None:
+    import importlib.util
+
+    test_settings = Settings(
+        workspaces_dir=tmp_path / "workspaces",
+        jobs_db_path=tmp_path / "workspaces" / "jobs.db",
+    )
+    app.dependency_overrides[get_settings] = lambda: test_settings
+    app.dependency_overrides[get_llm_dependency] = lambda: MockLLMClient()
+    try:
+        with TestClient(app) as client:
+            with SAMPLE_NB_PATH.open("rb") as f:
+                data = client.post(
+                    "/api/v1/pipeline/upload?sync=true",
+                    files={"file": ("sample_notebook.ipynb", f, "application/x-ipynb+json")},
+                ).json()
+            assert "src/monitoring.py" in data["generated_files"]
+            assert "monitoring/prometheus.yml" in data["generated_files"]
+            assert "monitoring/alerts.yml" in data["generated_files"]
+
+            repo_dir = test_settings.workspaces_dir / data["job_id"] / "repo"
+            alerts = (repo_dir / "monitoring/alerts.yml").read_text(encoding="utf-8")
+            assert "FeatureDriftDetected" in alerts
+
+            spec = importlib.util.spec_from_file_location("ml_mon", repo_dir / "src/monitoring.py")
+            assert spec and spec.loader
+            mod = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(mod)
+            m = mod.MLOpsMonitor()
+            m.set_baseline({"close": (100.0, 5.0)})
+            assert m.record_prediction(12.0, ok=True, features={"close": 103.0}) == []
+            assert m.record_prediction(14.0, ok=True, features={"close": 250.0}) == ["close"]
+            assert m.summary()["drift_alerts_total"] == 1
+    finally:
+        app.dependency_overrides.clear()
+
+
+def test_monitoring_summary_and_llm_telemetry(tmp_path: Path) -> None:
+    from app.main import _metrics
+
+    test_settings = Settings(
+        workspaces_dir=tmp_path / "workspaces",
+        jobs_db_path=tmp_path / "workspaces" / "jobs.db",
+    )
+    app.dependency_overrides[get_settings] = lambda: test_settings
+    try:
+        _metrics.record_pipeline_run("mlops", "completed", judge_score=1.0, duration_s=4.2)
+        _metrics.record_pipeline_run("llmops", "completed", judge_score=1.0, duration_s=3.8)
+        _metrics.record_llm_call("gpt-4o-mini", 400, 150, 210.5, ok=True)
+        with TestClient(app) as client:
+            mon = client.get("/api/v1/monitoring/summary")
+            assert mon.status_code == 200
+            body = mon.json()
+            assert body["mlops"]["runs_total"] >= 1
+            assert body["llmops"]["runs_total"] >= 1
+            assert body["llm_telemetry"]["total_tokens"] >= 550
+            assert body["llm_telemetry"]["estimated_cost_usd"] > 0
+            assert len(body["recent_llm_traces"]) >= 1
+
+            prom = client.get("/metrics").text
+            assert "mlops_llm_requests_total" in prom
+            assert "mlops_llm_tokens_total" in prom
+            assert "mlops_llm_estimated_cost_usd_total" in prom
+            assert "mlops_pipeline_runs_total" in prom
+    finally:
+        app.dependency_overrides.clear()

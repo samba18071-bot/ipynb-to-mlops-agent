@@ -1,0 +1,44 @@
+groups:
+  - name: {{ app_name }}_{{ mode }}_alerts
+    rules:
+{% if mode == "llmops" %}
+      - alert: HighLLMErrorRate
+        expr: llm_errors_total / clamp_min(llm_requests_total, 1) > 0.05
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "LLM error rate above 5% on {{ app_name }}"
+
+      - alert: HighLLMLatency
+        expr: llm_latency_ms_avg > 5000
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Average LLM latency above 5s on {{ app_name }}"
+
+      - alert: LLMCostSpike
+        expr: increase(llm_estimated_cost_usd_total[1h]) > 5
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Estimated LLM spend exceeded $5 in the last hour"
+{% else %}
+      - alert: HighPredictionErrorRate
+        expr: ml_prediction_errors_total / clamp_min(ml_predictions_total, 1) > 0.05
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Prediction error rate above 5% on {{ app_name }}"
+
+      - alert: FeatureDriftDetected
+        expr: increase(ml_drift_alerts_total[15m]) > 10
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Repeated feature drift anomalies detected on {{ app_name }}"
+{% endif %}

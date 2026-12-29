@@ -21,6 +21,9 @@ PROTECTED_INFRA_KEYS = {
     ".github/workflows/ci-cd.yml",
     "requirements.txt",
     "src/mlflow_utils.py",
+    "src/monitoring.py",
+    "monitoring/prometheus.yml",
+    "monitoring/alerts.yml",
 }
 
 SYSTEM_PROMPT = """You are a senior MLOps and Backend Systems Engineer.
@@ -73,7 +76,10 @@ def render_template_files(
     dockerfile_tpl = env.get_template("dockerfile.j2")
     cicd_tpl = env.get_template("github_cicd.yml.j2")
     dvc_tpl = env.get_template("dvc.yaml.j2")
+    prom_tpl = env.get_template("prometheus.yml.j2")
+    alerts_tpl = env.get_template("alerts.yml.j2")
     mlflow_utils_content = (TEMPLATES_DIR / "mlflow_utils.py").read_text(encoding="utf-8")
+    ml_monitoring_content = (TEMPLATES_DIR / "ml_monitoring.py").read_text(encoding="utf-8")
 
     dockerignore = (
         ".env\n"
@@ -100,6 +106,9 @@ def render_template_files(
             deploy_targets=normalized_targets,
         ),
         "src/mlflow_utils.py": mlflow_utils_content,
+        "src/monitoring.py": ml_monitoring_content,
+        "monitoring/prometheus.yml": prom_tpl.render(app_name=app_name),
+        "monitoring/alerts.yml": alerts_tpl.render(app_name=app_name, mode="mlops"),
         "src/__init__.py": "",
         "app/__init__.py": "",
         "tests/__init__.py": "",

@@ -785,6 +785,62 @@
     .dbg-item.retrying { border-color: rgba(245, 185, 66, 0.45); }
     .dbg-top { display: flex; justify-content: space-between; align-items: center; gap: 8px; flex-wrap: wrap; }
     .dbg-files { display: flex; gap: 6px; flex-wrap: wrap; margin-top: 6px; }
+    .mode-switch {
+      display: grid;
+      grid-template-columns: 1fr 1fr;
+      gap: 12px;
+      margin-bottom: 16px;
+    }
+    @media (max-width: 680px) { .mode-switch { grid-template-columns: 1fr; } }
+    .mode-card {
+      padding: 15px 16px;
+      border-radius: var(--radius-md);
+      border: 1.5px solid var(--border);
+      background: var(--panel);
+      cursor: pointer;
+      text-align: left;
+      color: var(--muted);
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+      transition-property: border-color, background-color, box-shadow, transform;
+      transition-duration: 190ms;
+      transition-timing-function: var(--ease-out);
+    }
+    .mode-card:hover { border-color: var(--border-strong); transform: translateY(-1px); }
+    .mode-card:active { transform: scale(0.985); }
+    .mode-card.active {
+      border-color: var(--accent);
+      background: linear-gradient(145deg, rgba(99, 145, 255, 0.16), rgba(16, 25, 47, 0.92));
+      box-shadow: 0 0 0 1px rgba(99, 145, 255, 0.35) inset, 0 12px 26px -18px rgba(99, 145, 255, 0.9);
+    }
+    .mode-card.llmops.active {
+      border-color: var(--accent-2);
+      background: linear-gradient(145deg, rgba(140, 123, 255, 0.18), rgba(16, 25, 47, 0.92));
+      box-shadow: 0 0 0 1px rgba(140, 123, 255, 0.38) inset, 0 12px 26px -18px rgba(140, 123, 255, 0.9);
+    }
+    .mode-card strong { font-size: 15px; color: var(--text); display: flex; align-items: center; gap: 8px; }
+    .mode-pill {
+      font-size: 10px;
+      font-weight: 700;
+      padding: 2px 7px;
+      border-radius: 999px;
+      letter-spacing: 0.4px;
+      text-transform: uppercase;
+      background: rgba(99, 145, 255, 0.18);
+      color: var(--accent);
+    }
+    .mode-pill.llmops { background: rgba(140, 123, 255, 0.22); color: #c4b8ff; }
+    .card.modal.mon-modal { max-width: 920px; width: 96%; max-height: 90vh; overflow-y: auto; }
+    .mon-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; margin-bottom: 14px; }
+    .mon-kpi-4 { display: grid; grid-template-columns: repeat(4, 1fr); gap: 10px; margin: 4px 0 0; }
+    @media (max-width: 720px) { .mon-grid, .mon-kpi-4 { grid-template-columns: 1fr 1fr; } }
+    .token-bar { height: 10px; border-radius: 999px; background: var(--bg); border: 1px solid var(--border); overflow: hidden; display: flex; margin: 8px 0; }
+    .token-in { background: var(--accent); height: 100%; transition: width 400ms var(--ease-out); }
+    .token-out { background: var(--accent-2); height: 100%; transition: width 400ms var(--ease-out); }
+    .trace-table { width: 100%; border-collapse: collapse; font-family: var(--mono); font-size: 11.5px; }
+    .trace-table th, .trace-table td { text-align: left; padding: 6px 8px; border-bottom: 1px solid rgba(148, 178, 255, 0.1); }
+    .trace-table th { color: var(--muted); font-weight: 600; font-size: 10.5px; text-transform: uppercase; }
     .warn-list { margin: 8px 0 0; padding-left: 18px; font-size: 12.5px; color: var(--warn); }
 
     /* Step 4 CI/CD Track */
@@ -1006,23 +1062,40 @@
       <div class="step-header">
         <div>
           <div class="step-kicker">Step 1 of 5</div>
-          <h2>Upload your artifact & pick deploy targets</h2>
-          <p>Drop a Jupyter notebook, trained scikit-learn <code>.pkl</code>, or multi-file <code>.zip</code> project. Untrusted code is parsed statically and never executed on the control plane.</p>
+          <h2 id="step1Headline">Choose pipeline type, upload & target clouds</h2>
+          <p id="step1Desc">Select MLOps (classical/deep learning) or LLMOps (LLM/RAG/agents). Each runs its own dedicated LangGraph pipeline, 14-check Judge, and Prometheus monitoring stack.</p>
         </div>
         <span class="chip" id="modeChip">Hosted / Self-Host Ready</span>
+      </div>
+
+      <div class="mode-switch" role="radiogroup" aria-label="Pipeline Type">
+        <button type="button" class="mode-card active" id="modeMlopsBtn" data-mode="mlops">
+          <strong>MLOps Pipeline <span class="mode-pill">ML</span></strong>
+          <span style="font-size:12.5px;">Classical & deep-learning models → FastAPI, MLflow, DVC, drift monitoring & OIDC CI/CD.</span>
+          <div class="file-types" style="justify-content:flex-start;">
+            <span class="chip">.ipynb</span><span class="chip">.pkl</span><span class="chip">.zip</span>
+          </div>
+        </button>
+        <button type="button" class="mode-card llmops" id="modeLlmopsBtn" data-mode="llmops">
+          <strong>LLMOps Pipeline <span class="mode-pill llmops">LLM</span></strong>
+          <span style="font-size:12.5px;">LLM, RAG & agent apps → Prompt Registry, Guardrails, Eval Gate, token/cost telemetry & OIDC CI/CD.</span>
+          <div class="file-types" style="justify-content:flex-start;">
+            <span class="chip">.ipynb</span><span class="chip">.py</span><span class="chip">.zip</span>
+          </div>
+        </button>
       </div>
 
       <div class="upload-grid">
         <div class="card">
           <h3>Artifact Source</h3>
-          <div class="dropzone" id="dropzone" role="button" tabindex="0" aria-label="Upload notebook, pickle model, or zip project">
+          <div class="dropzone" id="dropzone" role="button" tabindex="0" aria-label="Upload notebook, model, python file, or zip project">
             <div class="drop-icon" aria-hidden="true">
               <svg width="24" height="24" viewBox="0 0 24 24" fill="none">
                 <path d="M12 16V4m0 0l-4 4m4-4l4 4M4 16v2a2 2 0 002 2h12a2 2 0 002-2v-2" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
               </svg>
             </div>
             <strong style="font-size:14px;">Drop file here or click to browse</strong>
-            <div class="file-types">
+            <div class="file-types" id="dropFileChips">
               <span class="chip">.ipynb</span>
               <span class="chip">.pkl (safe static)</span>
               <span class="chip">.zip repo</span>
@@ -1381,6 +1454,58 @@
     </div>
   </div>
 
+  <!-- Live Monitoring Modal (MLOps & LLMOps) -->
+  <div class="modal-backdrop" id="monitorModal">
+    <div class="card modal mon-modal">
+      <div style="display:flex;justify-content:space-between;align-items:center;gap:12px;margin-bottom:14px;flex-wrap:wrap;">
+        <div>
+          <h3 style="margin:0;">MLOps & LLMOps Live Monitoring</h3>
+          <span class="muted">Real-time control-plane metrics, token/cost telemetry, and trace history (zero prompt/secret text logged).</span>
+        </div>
+        <div style="display:flex;gap:8px;align-items:center;">
+          <a class="btn sm" href="/metrics" target="_blank" rel="noopener noreferrer">Prometheus ↗</a>
+          <button type="button" class="btn sm" id="refreshMonBtn">Refresh</button>
+          <button type="button" class="btn sm" id="closeMonBtn">Close</button>
+        </div>
+      </div>
+
+      <div class="mon-grid">
+        <div class="rel-card" id="monMlopsCard">
+          <div class="rel-num">MLOps Pipeline Health</div>
+          <div class="score-grid" style="grid-template-columns:1fr 1fr;margin:0;" id="monMlopsStats"></div>
+        </div>
+        <div class="rel-card" id="monLlmopsCard" style="border-color:rgba(140,123,255,0.4);">
+          <div class="rel-num" style="color:#c4b8ff;">LLMOps Pipeline Health</div>
+          <div class="score-grid" style="grid-template-columns:1fr 1fr;margin:0;" id="monLlmopsStats"></div>
+        </div>
+      </div>
+
+      <div class="rel-card" style="margin-bottom:14px;">
+        <div class="rel-num" style="color:#c4b8ff;">LLM Token Usage, Latency & Cost Telemetry</div>
+        <div class="mon-kpi-4" id="monLlmTelemetry"></div>
+        <div class="token-bar" title="Prompt (blue) vs Completion (purple) tokens">
+          <div class="token-in" id="tokBarIn" style="width:50%;"></div>
+          <div class="token-out" id="tokBarOut" style="width:50%;"></div>
+        </div>
+        <div class="muted tabular" id="tokBarLabel">No live LLM calls recorded yet.</div>
+      </div>
+
+      <div class="rel-card">
+        <div class="rel-num">Recent LLM Telemetry Traces</div>
+        <div style="overflow-x:auto;">
+          <table class="trace-table">
+            <thead>
+              <tr><th>Model</th><th>Prompt Tok</th><th>Comp Tok</th><th>Latency</th><th>Est. Cost</th><th>Status</th></tr>
+            </thead>
+            <tbody id="monTraceBody">
+              <tr><td colspan="6" class="muted">No LLM traces yet.</td></tr>
+            </tbody>
+          </table>
+        </div>
+      </div>
+    </div>
+  </div>
+
   <div id="toastHost" aria-live="polite"></div>
 
   <script>
@@ -1420,6 +1545,8 @@
 
     let currentStep = 1;
     let maxUnlockedStep = 1;
+    let selectedMode = "mlops";
+    let monPollTimer = null;
     let selectedFile = null;
     let selectedTargets = new Set(["ghcr", "azure"]);
     let jobsCache = [];
@@ -1614,9 +1741,10 @@
       docsLink.href = "/docs"; docsLink.target = "_blank"; docsLink.rel = "noopener noreferrer";
       pills.appendChild(docsLink);
 
-      const metricsLink = el("a", "pill-link", "Metrics");
-      metricsLink.href = "/metrics"; metricsLink.target = "_blank"; metricsLink.rel = "noopener noreferrer";
-      pills.appendChild(metricsLink);
+      const monBtn = el("button", "pill-btn neutral", "Monitoring");
+      monBtn.type = "button";
+      monBtn.addEventListener("click", openMonitorModal);
+      pills.appendChild(monBtn);
 
       const modeChip = document.getElementById("modeChip");
       if (modeChip) {
@@ -2080,7 +2208,8 @@
       unlockForStatus(data.status);
       renderStepper();
 
-      document.getElementById("reviewJobChip").textContent = "Job " + data.job_id + " · " + data.status;
+      document.getElementById("reviewJobChip").textContent =
+        (data.pipeline_mode === "llmops" ? "LLMOPS · " : "MLOPS · ") + "Job " + data.job_id + " · " + data.status;
       const badge = document.getElementById("buildStatusBadge");
       badge.className = "badge " + data.status;
       badge.textContent = BADGE_MAP[data.status] || data.status;
@@ -2238,10 +2367,121 @@
       }
     }
 
+    async function refreshMonitoring() {
+      const res = await fetch("/api/v1/monitoring/summary");
+      if (!res.ok) return;
+      const d = await res.json();
+      const pj = d.persisted_jobs || {};
+
+      function fillMode(containerId, stats, dbTotal, dbDep) {
+        const box = document.getElementById(containerId);
+        box.textContent = "";
+        [
+          ["Saved Jobs", String(dbTotal || 0), ""],
+          ["Deployed", String(dbDep || 0), dbDep ? "pass" : ""],
+          ["Session Runs", String(stats.runs_total || 0), ""],
+          ["Avg Judge", stats.avg_judge_score != null ? Math.round(stats.avg_judge_score * 100) + "%" : "—", stats.avg_judge_score >= 0.9 ? "pass" : ""],
+        ].forEach(([k, v, cls]) => {
+          const c = el("div", "score-card" + (cls ? " " + cls : ""));
+          c.style.padding = "10px";
+          const inner = el("div");
+          inner.appendChild(el("div", "k", k));
+          inner.appendChild(el("div", "v tabular", v));
+          c.appendChild(inner);
+          box.appendChild(c);
+        });
+      }
+      fillMode("monMlopsStats", d.mlops || {}, pj.mlops_total, pj.mlops_deployed);
+      fillMode("monLlmopsStats", d.llmops || {}, pj.llmops_total, pj.llmops_deployed);
+
+      const lt = d.llm_telemetry || {};
+      const telBox = document.getElementById("monLlmTelemetry");
+      telBox.textContent = "";
+      [
+        ["LLM Calls", String(lt.calls_total || 0), ""],
+        ["Error Rate", Math.round((lt.error_rate || 0) * 100) + "%", (lt.error_rate || 0) > 0.05 ? "fail" : "pass"],
+        ["Avg Latency", (lt.avg_latency_ms || 0) + " ms", ""],
+        ["Est. Cost", "$" + Number(lt.estimated_cost_usd || 0).toFixed(4), ""],
+      ].forEach(([k, v, cls]) => {
+        const c = el("div", "score-card" + (cls ? " " + cls : ""));
+        c.style.padding = "10px";
+        const inner = el("div");
+        inner.appendChild(el("div", "k", k));
+        inner.appendChild(el("div", "v tabular", v));
+        c.appendChild(inner);
+        telBox.appendChild(c);
+      });
+
+      const pTok = Number(lt.prompt_tokens || 0);
+      const cTok = Number(lt.completion_tokens || 0);
+      const totalTok = pTok + cTok;
+      document.getElementById("tokBarIn").style.width = totalTok ? ((pTok / totalTok) * 100) + "%" : "50%";
+      document.getElementById("tokBarOut").style.width = totalTok ? ((cTok / totalTok) * 100) + "%" : "50%";
+      document.getElementById("tokBarLabel").textContent =
+        "Prompt: " + pTok.toLocaleString() + " tok · Completion: " + cTok.toLocaleString() + " tok · Total: " + totalTok.toLocaleString() + " tok";
+
+      const tbody = document.getElementById("monTraceBody");
+      tbody.textContent = "";
+      const traces = d.recent_llm_traces || [];
+      if (!traces.length) {
+        const tr = el("tr");
+        const td = el("td", "muted", "No live LLM calls recorded yet.");
+        td.colSpan = 6;
+        tr.appendChild(td);
+        tbody.appendChild(tr);
+      } else {
+        traces.forEach((t) => {
+          const tr = el("tr");
+          tr.appendChild(el("td", "", t.model));
+          tr.appendChild(el("td", "tabular", String(t.prompt_tokens)));
+          tr.appendChild(el("td", "tabular", String(t.completion_tokens)));
+          tr.appendChild(el("td", "tabular", String(t.latency_ms) + " ms"));
+          tr.appendChild(el("td", "tabular", "$" + Number(t.cost_usd || 0).toFixed(5)));
+          const stTd = el("td");
+          stTd.appendChild(el("span", "badge " + (t.status === "ok" ? "completed" : "failed"), t.status));
+          tr.appendChild(stTd);
+          tbody.appendChild(tr);
+        });
+      }
+    }
+
+    function openMonitorModal() {
+      document.getElementById("monitorModal").classList.add("open");
+      refreshMonitoring();
+      if (monPollTimer) clearInterval(monPollTimer);
+      monPollTimer = setInterval(refreshMonitoring, 5000);
+    }
+    function closeMonitorModal() {
+      document.getElementById("monitorModal").classList.remove("open");
+      if (monPollTimer) { clearInterval(monPollTimer); monPollTimer = null; }
+    }
+
+    async function setPipelineMode(mode) {
+      selectedMode = mode === "llmops" ? "llmops" : "mlops";
+      document.getElementById("modeMlopsBtn").classList.toggle("active", selectedMode === "mlops");
+      document.getElementById("modeLlmopsBtn").classList.toggle("active", selectedMode === "llmops");
+      document.getElementById("fileInput").accept = selectedMode === "llmops" ? ".ipynb,.py,.zip,.pkl" : ".ipynb,.pkl,.zip";
+      const appIn = document.getElementById("appName");
+      if (appIn.value === "mlops-service" || appIn.value === "llmops-service") {
+        appIn.value = selectedMode === "llmops" ? "llmops-service" : "mlops-service";
+      }
+      const chips = document.getElementById("dropFileChips");
+      chips.textContent = "";
+      (selectedMode === "llmops"
+        ? [".ipynb", ".py app/agent", ".zip repo"]
+        : [".ipynb", ".pkl (safe static)", ".zip repo"]
+      ).forEach((lbl) => chips.appendChild(el("span", "chip", lbl)));
+      const gr = await fetch("/api/v1/pipeline/graph?mode=" + encodeURIComponent(selectedMode));
+      if (gr.ok) {
+        const gd = await gr.json();
+        document.getElementById("mermaidBox").textContent = gd.mermaid || "";
+      }
+    }
+
     async function loadConfigAndGraph() {
       const [cfgRes, graphRes] = await Promise.all([
         fetch("/api/v1/pipeline/config"),
-        fetch("/api/v1/pipeline/graph"),
+        fetch("/api/v1/pipeline/graph?mode=" + encodeURIComponent(selectedMode)),
       ]);
       appConfig = await cfgRes.json();
       const graphData = await graphRes.json();
@@ -2293,10 +2533,15 @@
       jobsCache.forEach((job, idx) => {
         const card = el("div", "quick-job");
         if (job.job_id === activeJobId) card.style.borderColor = "var(--accent)";
-        const top = el("div", "quick-job-top");
-        top.appendChild(el("span", "job-id", job.job_id));
-        top.appendChild(el("span", "badge " + job.status, BADGE_MAP[job.status] || job.status));
-        card.appendChild(top);
+        const ctop = el("div", "quick-job-top");
+        const leftId = el("div", "");
+        leftId.style.display = "flex"; leftId.style.alignItems = "center"; leftId.style.gap = "6px";
+        leftId.appendChild(el("span", "job-id", job.job_id));
+        const mPill = el("span", "mode-pill" + (job.pipeline_mode === "llmops" ? " llmops" : ""), job.pipeline_mode === "llmops" ? "LLM" : "ML");
+        leftId.appendChild(mPill);
+        ctop.appendChild(leftId);
+        ctop.appendChild(el("span", "badge " + job.status, BADGE_MAP[job.status] || job.status));
+        card.appendChild(ctop);
         const sub = job.notebook_name + (job.judge_score !== null ? " · judge " + Math.round(job.judge_score * 100) + "%" : "");
         const rowAct = el("div", "job-row-actions");
         rowAct.appendChild(el("div", "job-sub", sub));
@@ -2333,7 +2578,11 @@
         if (idx < 3) {
           const clone = el("div", "quick-job");
           const ctop = el("div", "quick-job-top");
-          ctop.appendChild(el("span", "job-id", job.job_id));
+          const cid = el("div", "");
+          cid.style.display = "flex"; cid.style.alignItems = "center"; cid.style.gap = "6px";
+          cid.appendChild(el("span", "job-id", job.job_id));
+          cid.appendChild(el("span", "mode-pill" + (job.pipeline_mode === "llmops" ? " llmops" : ""), job.pipeline_mode === "llmops" ? "LLM" : "ML"));
+          ctop.appendChild(cid);
           ctop.appendChild(el("span", "badge " + job.status, BADGE_MAP[job.status] || job.status));
           clone.appendChild(ctop);
           clone.appendChild(el("div", "job-sub", sub));
@@ -2416,7 +2665,8 @@
       btn.textContent = "Uploading…";
       const form = new FormData();
       form.append("file", selectedFile);
-      form.append("app_name", document.getElementById("appName").value.trim() || "mlops-service");
+      form.append("pipeline_mode", selectedMode);
+      form.append("app_name", document.getElementById("appName").value.trim() || (selectedMode === "llmops" ? "llmops-service" : "mlops-service"));
       form.append("deploy_targets", Array.from(selectedTargets).join(","));
       form.append("enable_sandbox", String(document.getElementById("sandboxToggle").checked));
       try {
@@ -2433,6 +2683,11 @@
         btn.disabled = !selectedFile;
       }
     });
+
+    document.getElementById("modeMlopsBtn").addEventListener("click", () => setPipelineMode("mlops"));
+    document.getElementById("modeLlmopsBtn").addEventListener("click", () => setPipelineMode("llmops"));
+    document.getElementById("closeMonBtn").addEventListener("click", closeMonitorModal);
+    document.getElementById("refreshMonBtn").addEventListener("click", refreshMonitoring);
 
     /* Navigation Buttons */
     document.getElementById("openDrawerFromHome").addEventListener("click", openDrawer);
@@ -2638,6 +2893,7 @@
     document.addEventListener("keydown", (e) => {
       if (e.key === "Escape") {
         closeDrawer();
+        closeMonitorModal();
         document.querySelectorAll(".modal-backdrop.open").forEach((m) => m.classList.remove("open"));
         return;
       }
