@@ -2208,3 +2208,82 @@ def test_publish_reuses_existing_branch_updates_sha_and_skips_unchanged(tmp_path
     assert len(put_calls) == 1
     assert put_calls[0]["url"].endswith("/contents/changed.txt")
     assert put_calls[0]["json"]["sha"] == "oldfilesha999"
+
+
+def test_workspace_auto_restores_from_object_store_after_restart(tmp_path: Path) -> None:
+    import shutil
+    from app.main import get_object_store
+    from src.packaging.object_store import LocalObjectStore
+
+    class _RemoteLikeStore(LocalObjectStore):
+        @property
+        def backend_name(self) -> str:
+            return "azure"
+
+    obj = _RemoteLikeStore(tmp_path / "remote_obj")
+    test_settings = Settings(
+        workspaces_dir=tmp_path / "workspaces",
+        jobs_db_path=tmp_path / "workspaces" / "jobs.db",
+        github_token="ghp_mocktoken1234567890123456",
+        github_repo="acme/mlops-repo",
+    )
+    app.dependency_overrides[get_settings] = lambda: test_settings
+    app.dependency_overrides[get_llm_dependency] = lambda: MockLLMClient()
+    app.dependency_overrides[get_object_store] = lambda: obj
+
+    try:
+        with TestClient(app) as client:
+            with SAMPLE_NB_PATH.open("rb") as f:
+                up = client.post(
+                    "/api/v1/pipeline/upload?sync=true",
+                    files={"file": ("sample_notebook.ipynb", f, "application/x-ipynb+json")},
+                )
+            assert up.status_code == 200
+            job_id = up.json()["job_id"]
+            zip_path = test_settings.workspaces_dir / job_id / f"{job_id}.zip"
+            obj.put_bytes(f"jobs/{job_id}/{job_id}.zip", zip_path.read_bytes())
+
+            # Simulate ephemeral container wipe after restart/rollout
+            shutil.rmtree(test_settings.workspaces_dir / job_id)
+            assert not (test_settings.workspaces_dir / job_id).exists()
+
+            # File preview must auto-restore from object storage
+            f_resp = client.get(f"/api/v1/pipeline/jobs/{job_id}/files/app/main.py")
+            assert f_resp.status_code == 200
+            assert "FastAPI" in f_resp.json()["content"]
+
+            # Wipe again and verify /deploy also auto-restores
+            shutil.rmtree(test_settings.workspaces_dir / job_id)
+            fake_http = MagicMock()
+            fake_http.__enter__.return_value = fake_http
+            fake_http.get.return_value = MagicMock(
+                status_code=200,
+                json=lambda: {"object": {"sha": "abc123"}},
+                raise_for_status=lambda: None,
+            )
+            fake_http.post.side_effect = [
+                MagicMock(status_code=201, raise_for_status=lambda: None),
+                MagicMock(
+                    status_code=201,
+                    json=lambda: {
+                        "html_url": "https://github.com/acme/mlops-repo/pull/99",
+                        "number": 99,
+                        "head": {"sha": "deadbeef"},
+                    },
+                    raise_for_status=lambda: None,
+                ),
+            ]
+            fake_http.put.return_value = MagicMock(
+                status_code=201,
+                json=lambda: {"commit": {"sha": "deadbeef"}},
+                raise_for_status=lambda: None,
+            )
+            with patch("src.packaging.git_ops.httpx.Client", return_value=fake_http):
+                d_resp = client.post(
+                    f"/api/v1/pipeline/jobs/{job_id}/deploy",
+                    json={"confirm": True, "gate_on_ci": False},
+                )
+            assert d_resp.status_code == 200
+            assert d_resp.json()["pr_number"] == 99
+    finally:
+        app.dependency_overrides.clear()

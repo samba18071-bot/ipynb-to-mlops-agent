@@ -1,3 +1,4 @@
+import io
 import json
 import re
 import shutil
@@ -162,3 +163,51 @@ def create_workspace_zip(workspaces_dir: Path, job_id: str) -> Path:
             zf.write(path, arcname=rel.as_posix())
 
     return zip_path
+
+
+def restore_workspace_from_zip_bytes(
+    workspaces_dir: Path,
+    job_id: str,
+    zip_bytes: bytes,
+    diff_report: DiffReport | None = None,
+    stage_logs: list[str] | None = None,
+    status: str = "completed",
+) -> Path:
+    """Safely rehydrate an ephemeral job workspace directory from an archived zip blob."""
+    job_dir = _safe_job_dir(workspaces_dir, job_id)
+    project_dir = job_dir / "repo"
+    project_dir.mkdir(parents=True, exist_ok=True)
+    extracted_files: list[str] = []
+
+    with zipfile.ZipFile(io.BytesIO(zip_bytes), "r") as zf:
+        for info in zf.infolist():
+            if info.is_dir():
+                continue
+            # Reject symlinks embedded in archive
+            mode = (info.external_attr >> 16) & 0o170000
+            if mode == 0o120000:
+                continue
+            rel_name = info.filename
+            target = _safe_target_path(project_dir, rel_name)
+            target.parent.mkdir(parents=True, exist_ok=True)
+            with zf.open(info, "r") as src_f:
+                target.write_bytes(src_f.read())
+            extracted_files.append(rel_name)
+
+    diff_path = job_dir / "diff_report.json"
+    if diff_report is not None:
+        diff_path.write_text(diff_report.model_dump_json(indent=2), encoding="utf-8")
+    elif (project_dir / "diff_report.json").is_file():
+        diff_path.write_text(
+            (project_dir / "diff_report.json").read_text(encoding="utf-8"),
+            encoding="utf-8",
+        )
+
+    meta: dict[str, Any] = {
+        "job_id": job_id,
+        "status": status,
+        "stage_logs": list(stage_logs or []),
+        "generated_files": sorted(set(extracted_files)),
+    }
+    (job_dir / "job_meta.json").write_text(json.dumps(meta, indent=2), encoding="utf-8")
+    return job_dir

@@ -94,6 +94,7 @@ from src.packaging.workspace import (
     delete_workspace,
     load_job_state,
     read_workspace_file,
+    restore_workspace_from_zip_bytes,
     validate_job_id,
 )
 from src.queue import RedisJobQueue
@@ -606,6 +607,7 @@ def _run_ci_auto_debug(
             f"Auto-debug retry budget exhausted ({diff.debug_attempts}/{settings.max_debug_retries})."
         )
 
+    _ensure_workspace_restored(settings.workspaces_dir, job_id, obj_store, store)
     state = load_job_state(settings.workspaces_dir, job_id)
     project_dir: Path = state["project_dir"]
     files: dict[str, str] = {}
@@ -1959,6 +1961,7 @@ def get_job_file_content(
     principal: TenantPrincipal = Depends(get_current_principal),
     settings: Settings = Depends(get_settings),
     store: JobStore = Depends(get_job_store),
+    obj_store: ObjectStore = Depends(get_object_store),
 ) -> dict[str, Any]:
     try:
         validate_job_id(job_id)
@@ -1967,6 +1970,7 @@ def get_job_file_content(
             _assert_job_access(rec, principal)
         elif not principal.is_admin:
             raise HTTPException(status_code=404, detail=f"Job {job_id} not found")
+        _ensure_workspace_restored(settings.workspaces_dir, job_id, obj_store, store)
         content, is_binary, size = read_workspace_file(settings.workspaces_dir, job_id, file_path)
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
@@ -2087,6 +2091,7 @@ def deploy_job_to_github(
             _assert_job_access(rec, principal)
         elif not principal.is_admin:
             raise HTTPException(status_code=404, detail=f"Job {job_id} not found")
+        _ensure_workspace_restored(settings.workspaces_dir, job_id, obj_store, store)
         state = load_job_state(settings.workspaces_dir, job_id)
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
@@ -2280,6 +2285,34 @@ def refresh_ci_status(
         ci_run_url=rec.get("ci_run_url"),
         summary=rec.get("ci_summary", []),
     )
+
+
+def _ensure_workspace_restored(
+    workspaces_dir: Path,
+    job_id: str,
+    obj_store: ObjectStore | None,
+    store: JobStore | None = None,
+) -> bool:
+    """Restore an ephemeral job workspace from object storage if missing on local disk."""
+    validate_job_id(job_id)
+    job_dir = (workspaces_dir.resolve() / job_id).resolve()
+    if (job_dir / "job_meta.json").is_file() and (job_dir / "repo").is_dir():
+        return True
+    if obj_store is None or obj_store.backend_name == "local":
+        return False
+    raw_zip = obj_store.get_bytes(f"jobs/{job_id}/{job_id}.zip")
+    if not raw_zip:
+        return False
+    rec = store.get_job(job_id) if store is not None else None
+    restore_workspace_from_zip_bytes(
+        workspaces_dir=workspaces_dir,
+        job_id=job_id,
+        zip_bytes=raw_zip,
+        diff_report=rec.get("diff_report") if rec else None,
+        stage_logs=rec.get("stage_logs") if rec else None,
+        status=str(rec.get("status") or "completed") if rec else "completed",
+    )
+    return True
 
 
 @app.post("/api/v1/pipeline/jobs/{job_id}/ci-debug", response_model=CIDebugResponse)
