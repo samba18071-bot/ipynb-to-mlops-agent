@@ -101,6 +101,7 @@ class OpenAICompatibleLLMClient:
         max_tokens: int = 8192,
         timeout: float = 120.0,
         metrics_callback: Callable[..., None] | None = None,
+        status_callback: Callable[[str], None] | None = None,
         ollama_fallback_enabled: bool = False,
         ollama_base_url: str = "http://localhost:11434/v1",
         ollama_model: str = "qwen2.5:3b",
@@ -117,10 +118,37 @@ class OpenAICompatibleLLMClient:
         self._max_tokens = max_tokens
         self._timeout = timeout
         self._metrics_callback = metrics_callback
+        self._status_callback = status_callback
         self._ollama_fallback_enabled = ollama_fallback_enabled
         self._ollama_base_url = ollama_base_url.rstrip("/")
         self._ollama_model = ollama_model
         self._ollama_timeout = ollama_timeout
+
+    def with_status_callback(
+        self, callback: Callable[[str], None]
+    ) -> "OpenAICompatibleLLMClient":
+        """Return a per-job clone carrying a progress/retry callback without mutating shared state."""
+        return OpenAICompatibleLLMClient(
+            api_key=self._api_key,
+            model=self._model,
+            base_url=self._base_url,
+            max_tokens=self._max_tokens,
+            timeout=self._timeout,
+            metrics_callback=self._metrics_callback,
+            status_callback=callback,
+            ollama_fallback_enabled=self._ollama_fallback_enabled,
+            ollama_base_url=self._ollama_base_url,
+            ollama_model=self._ollama_model,
+            ollama_timeout=self._ollama_timeout,
+        )
+
+    def _emit_status(self, message: str) -> None:
+        if self._status_callback is None:
+            return
+        try:
+            self._status_callback(message)
+        except Exception:
+            return
 
     @property
     def _is_local_ollama(self) -> bool:
@@ -164,7 +192,7 @@ class OpenAICompatibleLLMClient:
                 {"role": "user", "content": user_prompt},
             ],
         }
-        max_attempts = 6 if allow_retries else 2
+        max_attempts = 4 if allow_retries else 2
         with httpx.Client(timeout=timeout) as client:
             response: httpx.Response | None = None
             for attempt in range(max_attempts):
@@ -174,13 +202,21 @@ class OpenAICompatibleLLMClient:
                         headers=headers,
                         json=payload,
                     )
-                except (httpx.ReadTimeout, httpx.ConnectTimeout):
+                except (httpx.ReadTimeout, httpx.ConnectTimeout) as exc:
                     if attempt < 1:
+                        self._emit_status(
+                            f"llm: {model} timed out ({type(exc).__name__}), retrying in 3s "
+                            f"(attempt {attempt + 2}/{max_attempts})"
+                        )
                         time.sleep(3.0)
                         continue
                     raise
                 if response.status_code in {429, 500, 502, 503, 504} and attempt < max_attempts - 1:
                     wait_s = _retry_wait_seconds(dict(response.headers), attempt, response.status_code)
+                    self._emit_status(
+                        f"llm: {model} returned HTTP {response.status_code}, retrying in {wait_s:.0f}s "
+                        f"(attempt {attempt + 2}/{max_attempts})"
+                    )
                     time.sleep(wait_s)
                     continue
                 response.raise_for_status()

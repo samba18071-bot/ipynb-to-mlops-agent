@@ -178,3 +178,107 @@ def test_llmops_graph_accepts_pkl_without_unpack_crash() -> None:
         })
         assert (Path(tmp) / "pkl01" / "repo" / "models" / "model.pkl").exists()
         assert res["status"] in {"completed", "completed_with_warnings"}
+
+
+def test_llm_client_retries_bounded_and_emits_status_callback() -> None:
+    import httpx
+    from unittest.mock import MagicMock
+    from src.agent.llm_client import OpenAICompatibleLLMClient
+
+    messages: list[str] = []
+    client = OpenAICompatibleLLMClient(
+        api_key="test-key",
+        model="openai/gpt-oss-120b",
+        base_url="https://api.groq.com/openai/v1",
+        ollama_fallback_enabled=False,
+    ).with_status_callback(messages.append)
+
+    req = httpx.Request("POST", "https://api.groq.com/openai/v1/chat/completions")
+    resp_429 = httpx.Response(429, headers={"retry-after": "2"}, request=req)
+    resp_ok = httpx.Response(
+        200,
+        json={"choices": [{"message": {"content": '{"src/a.py": "x = 1\\n"}'}}]},
+        request=req,
+    )
+    mock_http = MagicMock()
+    mock_http.__enter__.return_value = mock_http
+    mock_http.post.side_effect = [resp_429, resp_ok]
+
+    with (
+        patch("src.agent.llm_client.httpx.Client", return_value=mock_http),
+        patch("src.agent.llm_client.time.sleep") as mock_sleep,
+    ):
+        out = client.generate_json("sys", "usr")
+
+    assert out == {"src/a.py": "x = 1\n"}
+    mock_sleep.assert_called_once_with(3.0)
+    assert any("HTTP 429" in m and "attempt 2/4" in m for m in messages)
+
+
+def test_run_pipeline_job_advances_stage_before_llm_completes(tmp_path) -> None:
+    import json
+    from app.main import _run_pipeline_job
+    from src.agent.llm_client import OpenAICompatibleLLMClient
+    from src.config import Settings
+    from src.packaging.job_store import JobStore
+
+    nb_bytes = json.dumps({
+        "nbformat": 4,
+        "nbformat_minor": 5,
+        "metadata": {},
+        "cells": [
+            {"id": "cell-1", "cell_type": "code", "execution_count": None, "metadata": {}, "outputs": [], "source": ["import numpy as np\nx = np.array([1, 2])\n"]}
+        ],
+    }).encode("utf-8")
+
+    settings = Settings(
+        workspaces_dir=tmp_path / "ws",
+        jobs_db_path=tmp_path / "jobs.db",
+        llm_api_key="test-key",
+        ollama_fallback_enabled=False,
+        max_repair_retries=0,
+        max_debug_retries=0,
+    )
+    store = JobStore(settings.jobs_db_path)
+    store.create_job("abc123def456", "sample.ipynb", owner_id="u1", pipeline_mode="mlops")
+
+    seen_stage_during_llm: list[str] = []
+
+    def fake_call_chat_completions(self, **kwargs):
+        rec = store.get_job("abc123def456")
+        assert rec is not None
+        seen_stage_during_llm.append(rec["current_stage"])
+        self._emit_status("llm: test retry status")
+        return {
+            "src/data.py": "def load_data():\n    return [1, 2]\n",
+            "src/train.py": "from src.mlflow_utils import start_mlflow_run, log_training_summary\ndef train():\n    with start_mlflow_run(experiment_name='e'):\n        log_training_summary(params={}, metrics={})\n",
+            "src/predict.py": "from pydantic import BaseModel\nclass Req(BaseModel):\n    x: float\n",
+            "app/main.py": "from contextlib import asynccontextmanager\nfrom fastapi import FastAPI\n@asynccontextmanager\nasync def lifespan(app: FastAPI):\n    yield\napp = FastAPI(lifespan=lifespan)\n@app.get('/health')\ndef health():\n    return {'status': 'ok'}\n",
+            "tests/test_smoke.py": "def test_ok():\n    assert True\n",
+        }
+
+    client = OpenAICompatibleLLMClient(
+        api_key="test-key",
+        model="openai/gpt-oss-120b",
+        base_url="https://api.groq.com/openai/v1",
+        ollama_fallback_enabled=False,
+    )
+    with patch.object(OpenAICompatibleLLMClient, "_call_chat_completions", fake_call_chat_completions):
+        _run_pipeline_job(
+            job_id="abc123def456",
+            notebook_name="sample.ipynb",
+            raw_bytes=nb_bytes,
+            app_name="svc",
+            deploy_targets=["azure"],
+            enable_sandbox=False,
+            settings=settings,
+            llm_client=client,
+            store=store,
+            pipeline_mode="mlops",
+        )
+
+    assert seen_stage_during_llm == ["refactor"]
+    final_rec = store.get_job("abc123def456")
+    assert final_rec is not None
+    assert any("llm: test retry status" in line for line in final_rec["stage_logs"])
+

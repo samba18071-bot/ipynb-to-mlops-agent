@@ -460,7 +460,12 @@ def _resolve_llm_client(
             model=byok["model"],
             base_url=byok["base_url"],
             max_tokens=settings.llm_max_tokens,
+            timeout=settings.llm_timeout_seconds,
             metrics_callback=_metrics.record_llm_call,
+            ollama_fallback_enabled=settings.ollama_fallback_enabled,
+            ollama_base_url=settings.ollama_base_url,
+            ollama_model=settings.ollama_model,
+            ollama_timeout=settings.ollama_timeout_seconds,
         )
     fallback_client._metrics_callback = _metrics.record_llm_call
     return fallback_client
@@ -490,6 +495,37 @@ def _parse_deploy_targets(raw: str) -> list[str]:
             f"Unsupported deploy target(s): {', '.join(invalid)}. Allowed: azure, aws, gcp, ghcr."
         )
     return list(dict.fromkeys(items))
+
+
+def _next_pipeline_stage(node_name: str, merged_state: dict[str, Any]) -> str | None:
+    """Predict the next executing LangGraph node so UI progress advances before slow calls run."""
+    if node_name == "ingest":
+        return "refactor"
+    if node_name in {"refactor", "repair"}:
+        return "validate"
+    if node_name == "validate":
+        has_errors = bool(merged_state.get("validation_errors"))
+        if has_errors and merged_state.get("repair_attempts", 0) < merged_state.get("max_repair_retries", 3):
+            return "repair"
+        return "judge"
+    if node_name == "judge":
+        if (
+            not merged_state.get("judge_approved", False)
+            and merged_state.get("repair_attempts", 0) < merged_state.get("max_repair_retries", 3)
+        ):
+            return "repair"
+        return "sandbox"
+    if node_name == "sandbox":
+        if (
+            merged_state.get("sandbox_executed", False)
+            and merged_state.get("sandbox_passed") is False
+            and merged_state.get("debug_attempts", 0) < merged_state.get("max_debug_retries", 2)
+        ):
+            return "debug"
+        return "package"
+    if node_name == "debug":
+        return "sandbox"
+    return None
 
 
 def _run_pipeline_job(
@@ -522,26 +558,57 @@ def _run_pipeline_job(
         "sandbox_image": settings.sandbox_image,
         "sandbox_timeout_seconds": settings.sandbox_timeout_seconds,
     }
-    graph = (
-        build_llmops_graph(llm_client=llm_client)
-        if pipeline_mode == "llmops"
-        else build_pipeline_graph(llm_client=llm_client)
-    )
     merged_state: dict[str, Any] = dict(initial_state)
-    store.update_stage(job_id, "ingest", [f"queued: {pipeline_mode.upper()} worker started"], status="running")
+    active_stage = ["ingest"]
+    live_logs: list[str] = [f"queued: {pipeline_mode.upper()} worker started"]
+
+    def _on_llm_status(msg: str) -> None:
+        live_logs.append(msg)
+        store.update_stage(
+            job_id,
+            active_stage[0],
+            list(live_logs),
+            status="running",
+            warnings=list(merged_state.get("warnings", [])),
+        )
+        log_json_event("llm_retry", job_id=job_id, mode=pipeline_mode, stage=active_stage[0], detail=msg)
+
+    job_llm = (
+        llm_client.with_status_callback(_on_llm_status)
+        if isinstance(llm_client, OpenAICompatibleLLMClient)
+        else llm_client
+    )
+    graph = (
+        build_llmops_graph(llm_client=job_llm)
+        if pipeline_mode == "llmops"
+        else build_pipeline_graph(llm_client=job_llm)
+    )
+    store.update_stage(job_id, "ingest", list(live_logs), status="running")
 
     try:
         for update in graph.stream(initial_state, stream_mode="updates"):
             for node_name, delta in update.items():
                 if isinstance(delta, dict):
                     merged_state.update(delta)
+                    node_logs = list(merged_state.get("stage_logs", []))
+                    # Preserve live LLM retry lines alongside node stage logs.
+                    for item in live_logs:
+                        if item.startswith(("llm:", "queued:")) and item not in node_logs:
+                            node_logs.append(item)
+                    live_logs = node_logs
+                    next_stage = _next_pipeline_stage(node_name, merged_state)
+                    display_stage = next_stage or node_name
+                    active_stage[0] = display_stage
+                    if next_stage == "refactor":
+                        live_logs.append("llm: synthesizing production modules via configured model...")
                     store.update_stage(
                         job_id,
-                        node_name,
-                        list(merged_state.get("stage_logs", [])),
+                        display_stage,
+                        list(live_logs),
                         status="running",
                         warnings=list(merged_state.get("warnings", [])),
                     )
+                    log_json_event("job_stage", job_id=job_id, mode=pipeline_mode, stage=display_stage)
         diff_report: DiffReport = merged_state["diff_report"]
         generated_files = sorted(
             set(merged_state.get("files", {}).keys())
@@ -550,7 +617,7 @@ def _run_pipeline_job(
         store.complete_job(
             job_id=job_id,
             status=merged_state["status"],
-            stage_logs=list(merged_state.get("stage_logs", [])),
+            stage_logs=list(live_logs),
             generated_files=generated_files,
             diff_report=diff_report,
         )
@@ -580,7 +647,10 @@ def _run_pipeline_job(
             if isinstance(exc, (NotebookIngestionError, RuntimeError, ValueError))
             else f"Pipeline execution failed: {type(exc).__name__}"
         )
-        logs = list(merged_state.get("stage_logs", []))
+        logs = list(live_logs)
+        for item in merged_state.get("stage_logs", []):
+            if item not in logs:
+                logs.append(item)
         logs.append(f"error: {safe_msg}")
         store.fail_job(job_id, safe_msg, stage_logs=logs)
         _schedule_snapshot_sqlite(store, obj_store)

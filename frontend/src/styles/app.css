@@ -221,6 +221,7 @@ textarea {
   align-items: center;
   gap: 10px;
   min-width: 0;
+  flex: 1 1 200px;
 }
 
 .brand-mark {
@@ -270,16 +271,26 @@ textarea {
   align-items: center;
   gap: 5px;
   flex-wrap: nowrap;
+  flex-shrink: 0;
+  max-width: 100%;
   overflow-x: auto;
   scrollbar-width: none;
 }
 .pill-strip::-webkit-scrollbar { display: none; }
+
+.pill-text {
+  max-width: 136px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
 
 .pill-btn,
 .pill-link {
   display: inline-flex;
   align-items: center;
   gap: 5px;
+  flex-shrink: 0;
   min-height: 32px;
   padding: 0 9px;
   border-radius: 9px;

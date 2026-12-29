@@ -38,7 +38,7 @@ class Settings(BaseSettings):
     max_repair_retries: int = 3
     max_debug_retries: int = 2
     max_upload_bytes: int = 25 * 1024 * 1024
-    max_worker_threads: int = 2
+    max_worker_threads: int = 6
 
     auth_mode: str = "optional"  # "optional" (local dev) | "required" (cloud multi-user)
     allow_self_signup: bool = True

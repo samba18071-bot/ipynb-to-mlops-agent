@@ -653,18 +653,26 @@ export default function App() {
               <button
                 type="button"
                 className={`pill-btn${config.llm_configured ? ' connected' : ''}`}
+                title={config.llm_configured ? `LLM: ${config.llm_model}` : 'Configure LLM'}
                 onClick={() => setLlmOpen(true)}
               >
                 <span className={`dot-live${config.llm_configured ? ' ok' : ' warn'}`} />
-                {config.llm_configured ? `LLM: ${config.llm_model}` : 'Configure LLM'}
+                <span className="pill-text">
+                  {config.llm_configured ? `${config.llm_model}` : 'Configure LLM'}
+                </span>
               </button>
               <button
                 type="button"
                 className={`pill-btn${config.github_configured ? ' connected' : ''}`}
+                title={config.github_configured ? (config.github_repo || 'GitHub') : 'Connect GitHub'}
                 onClick={() => setGhOpen(true)}
               >
                 <GitPullRequest size={13} />
-                {config.github_configured ? config.github_repo : 'GitHub'}
+                <span className="pill-text">
+                  {config.github_configured
+                    ? (config.github_repo || '').split('/').pop() || config.github_repo
+                    : 'GitHub'}
+                </span>
               </button>
               <button
                 type="button"

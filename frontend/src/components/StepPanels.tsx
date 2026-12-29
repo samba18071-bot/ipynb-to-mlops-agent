@@ -156,6 +156,7 @@ export function StepUpload({
 
       <div className="upload-grid">
         <label
+          htmlFor="artifact-file-input"
           className={`dropzone${dragging ? ' drag' : ''}`}
           onDragOver={(e) => {
             e.preventDefault();
@@ -163,9 +164,10 @@ export function StepUpload({
           }}
           onDragLeave={() => setDragging(false)}
           onDrop={onDrop}
-          onClick={() => inputRef.current?.click()}
         >
           <input
+            id="artifact-file-input"
+            name="file"
             ref={inputRef}
             type="file"
             accept={accept}
@@ -183,9 +185,11 @@ export function StepUpload({
         </label>
 
         <div>
-          <label className="field">
+          <label className="field" htmlFor="service-name-input">
             Service Name
             <input
+              id="service-name-input"
+              name="app_name"
               type="text"
               value={appName}
               onChange={(e) => setAppName(e.target.value)}
@@ -269,7 +273,11 @@ export function StepBuildDock({
 }) {
   const meta = STAGES.find((s) => s.id === selectedStage) || STAGES[0];
   const logs = jobData?.stage_logs || [];
-  const stageLogs = logs.filter((l) => String(l).trim().startsWith(`${meta.id}:`));
+  const stageLogs = logs.filter((l) => {
+    const trimmed = String(l).trim();
+    if (trimmed.startsWith(`${meta.id}:`)) return true;
+    return meta.id === 'refactor' && trimmed.startsWith('llm:');
+  });
   const status = jobData?.status || 'queued';
   const badgeText = BADGE_LABELS[status] || status;
   const canInspect = jobData && !['queued', 'running', 'failed'].includes(status);
@@ -875,8 +883,17 @@ export function StepRelease({
               Retry &amp; Auto-Fix Deploy ({usedDbg}/{maxDbg})
             </button>
           )}
-          <span className={`badge ${jobData.status}`} style={{ alignSelf: 'flex-start' }}>
-            {BADGE_LABELS[jobData.status] || jobData.status}
+          <span
+            className={`badge ${
+              ['awaiting_ci', 'ci_passed', 'ci_failed', 'deploying', 'deployed', 'deploy_failed'].includes(jobData.status)
+                ? jobData.status
+                : ''
+            }`}
+            style={{ alignSelf: 'flex-start' }}
+          >
+            {['awaiting_ci', 'ci_passed', 'ci_failed', 'deploying', 'deployed', 'deploy_failed'].includes(jobData.status)
+              ? BADGE_LABELS[jobData.status] || jobData.status
+              : 'not deployed'}
           </span>
         </div>
       </div>
