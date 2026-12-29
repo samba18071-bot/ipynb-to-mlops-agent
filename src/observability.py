@@ -192,16 +192,16 @@ class MetricsRegistry:
                     "# TYPE mlops_job_transitions_total counter",
                 ]
             )
-            for status, count in sorted(self._jobs.items()):
-                lines.append(f'mlops_job_transitions_total{{status="{status}"}} {count}')
+            for job_status, count in sorted(self._jobs.items()):
+                lines.append(f'mlops_job_transitions_total{{status="{job_status}"}} {count}')
             lines.extend(
                 [
                     "# HELP mlops_pipeline_runs_total Total pipeline runs partitioned by mode and status.",
                     "# TYPE mlops_pipeline_runs_total counter",
                 ]
             )
-            for (mode, status), count in sorted(self._mode_runs.items()):
-                lines.append(f'mlops_pipeline_runs_total{{mode="{mode}",status="{status}"}} {count}')
+            for (mode, run_status), count in sorted(self._mode_runs.items()):
+                lines.append(f'mlops_pipeline_runs_total{{mode="{mode}",status="{run_status}"}} {count}')
             lines.extend(
                 [
                     "# HELP mlops_llm_requests_total Total LLM API calls from control plane.",

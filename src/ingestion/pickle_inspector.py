@@ -167,99 +167,108 @@ def _is_feature_name_candidate(s: str) -> bool:
     return True
 
 
+@dataclass
+class _PickleScanState:
+    protocol: int = 0
+    globals_found: list[str] = field(default_factory=list)
+    dangerous: list[str] = field(default_factory=list)
+    str_stack: list[str | None] = field(default_factory=list)
+    memo: dict[int, str | None] = field(default_factory=dict)
+    memo_idx: int = 0
+    last_val: str | None = None
+    feature_hints: list[str] = field(default_factory=list)
+    capture_features: bool = False
+    feature_window: int = 0
+    op_count: int = 0
+    allow_joblib_frames: bool = False
+
+
 def _scan_opcodes_chunk(
     chunk: bytes,
-    state: dict[str, object],
+    state: _PickleScanState,
 ) -> tuple[int, bool]:
     """Scan one pickle chunk or frame statically, updating shared state.
 
     Returns (bytes_consumed_hint, saw_stop).
     """
-    globals_found: list[str] = state["globals_found"]  # type: ignore[assignment]
-    dangerous: list[str] = state["dangerous"]  # type: ignore[assignment]
-    str_stack: list[str | None] = state["str_stack"]  # type: ignore[assignment]
-    memo: dict[int, str | None] = state["memo"]  # type: ignore[assignment]
-    feature_hints: list[str] = state["feature_hints"]  # type: ignore[assignment]
-    last_val: str | None = state["last_val"]  # type: ignore[assignment]
     saw_stop = False
     last_pos = 0
+    last_val = state.last_val
 
     try:
         for opcode, arg, pos in pickletools.genops(io.BytesIO(chunk)):
-            last_pos = pos
-            state["op_count"] = int(state["op_count"]) + 1  # type: ignore[arg-type]
-            if int(state["op_count"]) > _MAX_OPS:  # type: ignore[arg-type]
+            last_pos = pos if pos is not None else last_pos
+            state.op_count += 1
+            if state.op_count > _MAX_OPS:
                 raise NotebookIngestionError("Uploaded .pkl exceeds safe opcode inspection limit.")
 
             name = opcode.name
             if name == "PROTO" and isinstance(arg, int):
-                state["protocol"] = arg
+                state.protocol = arg
             elif name == "GLOBAL" and isinstance(arg, str):
                 parts = arg.split()
                 if len(parts) == 2:
                     mod, obj = parts[0], parts[1]
-                    globals_found.append(f"{mod}.{obj}")
+                    state.globals_found.append(f"{mod}.{obj}")
                     if _is_dangerous_global(mod, obj):
-                        dangerous.append(f"{mod}.{obj}")
+                        state.dangerous.append(f"{mod}.{obj}")
                 last_val = None
             elif name == "STACK_GLOBAL":
-                obj = str_stack.pop() if str_stack else None
-                mod = str_stack.pop() if str_stack else None
-                if mod and obj:
-                    globals_found.append(f"{mod}.{obj}")
-                    if _is_dangerous_global(mod, obj):
-                        dangerous.append(f"{mod}.{obj}")
-                elif mod is None or obj is None:
-                    dangerous.append("<dynamic STACK_GLOBAL>")
+                obj_opt = state.str_stack.pop() if state.str_stack else None
+                mod_opt = state.str_stack.pop() if state.str_stack else None
+                if mod_opt and obj_opt:
+                    state.globals_found.append(f"{mod_opt}.{obj_opt}")
+                    if _is_dangerous_global(mod_opt, obj_opt):
+                        state.dangerous.append(f"{mod_opt}.{obj_opt}")
+                elif mod_opt is None or obj_opt is None:
+                    state.dangerous.append("<dynamic STACK_GLOBAL>")
                 last_val = None
             elif name in {"SHORT_BINUNICODE", "BINUNICODE", "BINUNICODE8", "UNICODE", "SHORT_BINSTRING", "BINSTRING", "STRING"}:
                 if isinstance(arg, str):
-                    str_stack.append(arg)
+                    state.str_stack.append(arg)
                     last_val = arg
-                    if len(str_stack) > 64:
-                        del str_stack[:-64]
+                    if len(state.str_stack) > 64:
+                        del state.str_stack[:-64]
                     if arg in {"feature_names_in_", "feature_names", "columns"}:
-                        state["capture_features"] = True
-                        state["feature_window"] = 80
-                    elif state["capture_features"] and _is_feature_name_candidate(arg):
-                        if arg not in feature_hints:
-                            feature_hints.append(arg)
+                        state.capture_features = True
+                        state.feature_window = 80
+                    elif state.capture_features and _is_feature_name_candidate(arg):
+                        if arg not in state.feature_hints:
+                            state.feature_hints.append(arg)
             elif name == "MEMOIZE":
-                memo_idx = int(state["memo_idx"])  # type: ignore[arg-type]
-                memo[memo_idx] = last_val
-                state["memo_idx"] = memo_idx + 1
+                state.memo[state.memo_idx] = last_val
+                state.memo_idx += 1
             elif name in {"PUT", "BINPUT", "LONG_BINPUT"} and isinstance(arg, int):
-                memo[arg] = last_val
+                state.memo[arg] = last_val
             elif name in {"GET", "BINGET", "LONG_BINGET"} and isinstance(arg, int):
-                val = memo.get(arg)
-                str_stack.append(val)
+                val = state.memo.get(arg)
+                state.str_stack.append(val)
                 last_val = val
-                if len(str_stack) > 64:
-                    del str_stack[:-64]
+                if len(state.str_stack) > 64:
+                    del state.str_stack[:-64]
             elif name in {"TUPLE", "TUPLE1", "TUPLE2", "TUPLE3", "EMPTY_TUPLE", "DICT", "EMPTY_DICT", "LIST", "EMPTY_LIST", "NEWOBJ", "NEWOBJ_EX", "REDUCE", "BUILD", "POP", "POP_MARK"}:
-                if name == "POP" and str_stack:
-                    str_stack.pop()
+                if name == "POP" and state.str_stack:
+                    state.str_stack.pop()
                 last_val = None
             elif name == "STOP":
                 saw_stop = True
                 break
 
-            if state["capture_features"]:
-                win = int(state["feature_window"]) - 1  # type: ignore[arg-type]
-                state["feature_window"] = win
-                if win <= 0:
-                    state["capture_features"] = False
+            if state.capture_features:
+                state.feature_window -= 1
+                if state.feature_window <= 0:
+                    state.capture_features = False
     except ValueError as exc:
         msg = str(exc)
         # In joblib-framed streams, each frame between raw numpy payloads ends without STOP.
-        if "pickle exhausted before seeing STOP" in msg and state.get("allow_joblib_frames"):
+        if "pickle exhausted before seeing STOP" in msg and state.allow_joblib_frames:
             pass
-        elif state.get("allow_joblib_frames") and "joblib.numpy_pickle.NumpyArrayWrapper" in globals_found:
+        elif state.allow_joblib_frames and "joblib.numpy_pickle.NumpyArrayWrapper" in state.globals_found:
             pass
         else:
             raise NotebookIngestionError(f"Failed to safely inspect .pkl opcodes: {exc}") from exc
 
-    state["last_val"] = last_val
+    state.last_val = last_val
     return last_pos, saw_stop
 
 
@@ -268,24 +277,11 @@ def _extract_globals_and_strings(stream: bytes) -> tuple[int, list[str], list[st
     import struct
 
     is_joblib_stream = b"joblib.numpy_pickle" in stream and b"NumpyArrayWrapper" in stream
-    state: dict[str, object] = {
-        "protocol": 0,
-        "globals_found": [],
-        "dangerous": [],
-        "str_stack": [],
-        "memo": {},
-        "memo_idx": 0,
-        "last_val": None,
-        "feature_hints": [],
-        "capture_features": False,
-        "feature_window": 0,
-        "op_count": 0,
-        "allow_joblib_frames": is_joblib_stream,
-    }
+    state = _PickleScanState(allow_joblib_frames=is_joblib_stream)
 
     try:
         if is_joblib_stream and stream[0:1] == b"\x80" and len(stream) >= 11 and stream[2:3] == b"\x95":
-            state["protocol"] = stream[1]
+            state.protocol = stream[1]
             pos = 2
             while pos < len(stream):
                 if stream[pos : pos + 1] == b"\x95" and pos + 9 <= len(stream):
@@ -309,16 +305,13 @@ def _extract_globals_and_strings(stream: bytes) -> tuple[int, list[str], list[st
     except Exception as exc:
         raise NotebookIngestionError(f"Failed to safely inspect .pkl opcodes: {exc}") from exc
 
-    dangerous: list[str] = state["dangerous"]  # type: ignore[assignment]
-    if dangerous:
-        uniq = ", ".join(sorted(set(dangerous))[:8])
+    if state.dangerous:
+        uniq = ", ".join(sorted(set(state.dangerous))[:8])
         raise NotebookIngestionError(
             f"Rejected unsafe .pkl artifact: forbidden executable global(s) detected: {uniq}"
         )
 
-    globals_found: list[str] = state["globals_found"]  # type: ignore[assignment]
-    feature_hints: list[str] = state["feature_hints"]  # type: ignore[assignment]
-    return int(state["protocol"]), sorted(set(globals_found)), feature_hints[:32]
+    return state.protocol, sorted(set(state.globals_found)), state.feature_hints[:32]
 
 
 def inspect_pickle_bytes(raw_bytes: bytes) -> PickleInspection:

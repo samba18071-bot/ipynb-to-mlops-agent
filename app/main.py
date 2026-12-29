@@ -29,6 +29,7 @@ from fastapi.middleware.gzip import GZipMiddleware
 from fastapi.responses import FileResponse, HTMLResponse, PlainTextResponse, RedirectResponse, StreamingResponse
 from pydantic import SecretStr
 
+from app.routers.verifier import build_verifier_router
 from app.schemas import (
     AuthLoginRequest,
     AuthRegisterRequest,
@@ -1615,7 +1616,7 @@ def link_cloud_account(
     """Validate and store a tenant's OIDC cloud account configuration (encrypted at rest when configured)."""
     _require_scope(principal, "cloud:manage")
     p = _validate_cloud_provider(provider)
-    model_cls = {
+    model_cls: Any = {
         "azure": AzureCloudLinkRequest,
         "aws": AWSCloudLinkRequest,
         "gcp": GCPCloudLinkRequest,
@@ -2989,8 +2990,6 @@ def complete_ci_gated_job(
         message=msg,
     )
 
-
-from app.routers.verifier import build_verifier_router
 
 app.include_router(
     build_verifier_router(

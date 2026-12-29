@@ -17,6 +17,10 @@ from src.agent.llmops_refactorer import (
 from src.agent.refactorer import build_rewritten_paths, merge_project_files
 from src.agent.sandbox import run_sandbox_smoke_tests
 from src.agent.validator import validate_generated_project
+from src.ingestion.parser import parse_notebook_bytes
+from src.ingestion.pickle_inspector import parse_pickle_bytes
+from src.ingestion.project_inspector import parse_project_zip_bytes
+from src.packaging.workspace import create_workspace_zip, write_workspace
 
 LLMOPS_REQUIRED_PY = (
     "src/llm_app.py",
@@ -26,10 +30,6 @@ LLMOPS_REQUIRED_PY = (
     "app/main.py",
     "tests/test_smoke.py",
 )
-from src.ingestion.parser import parse_notebook_bytes
-from src.ingestion.pickle_inspector import parse_pickle_bytes
-from src.ingestion.project_inspector import parse_project_zip_bytes
-from src.packaging.workspace import create_workspace_zip, write_workspace
 
 
 class LLMOpsState(TypedDict, total=False):

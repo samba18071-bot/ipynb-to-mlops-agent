@@ -932,9 +932,6 @@ def test_pickle_static_inspection_and_upload_security(tmp_path: Path) -> None:
     import os
     import pickle
     import zlib
-    import pandas as pd
-    import pickle
-    import zlib
     from src.ingestion.pickle_inspector import parse_pickle_bytes
 
     # 1. Malicious pickle payloads must be rejected WITHOUT executing

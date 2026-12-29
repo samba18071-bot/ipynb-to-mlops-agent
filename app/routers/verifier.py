@@ -15,7 +15,7 @@ def build_verifier_router(
     get_current_principal: Callable[..., Any],
     get_settings: Callable[..., Settings],
     require_scope: Callable[[TenantPrincipal, str], None],
-    validate_job_id: Callable[[str], None],
+    validate_job_id: Callable[[str], str],
 ) -> APIRouter:
     """Create the isolated Refactor Verifier APIRouter without circular app.main imports."""
     router = APIRouter(prefix="/api/v1/pipeline", tags=["verifier"])
