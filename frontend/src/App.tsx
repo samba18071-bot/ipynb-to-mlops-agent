@@ -79,6 +79,7 @@ export default function App() {
   const [elapsed, setElapsed] = useState<string>('00:00');
   const startedAtRef = useRef<number | null>(null);
   const sseRef = useRef<EventSource | null>(null);
+  const jobPollRef = useRef<number | null>(null);
   const ciPollRef = useRef<number | null>(null);
 
   const [activeFile, setActiveFile] = useState<string | null>(null);
@@ -113,6 +114,10 @@ export default function App() {
     if (sseRef.current) {
       sseRef.current.close();
       sseRef.current = null;
+    }
+    if (jobPollRef.current !== null) {
+      window.clearInterval(jobPollRef.current);
+      jobPollRef.current = null;
     }
   }, []);
 
@@ -277,24 +282,80 @@ export default function App() {
         const data = await syncJobState(jobId, true);
         if (['queued', 'running'].includes(data.status)) {
           startedAtRef.current = Date.now();
-          const es = new EventSource(`/api/v1/pipeline/jobs/${encodeURIComponent(jobId)}/events`);
-          sseRef.current = es;
-          es.onmessage = () => {
-            void syncJobState(jobId, false).then((latest) => {
-              if (!['queued', 'running'].includes(latest.status)) {
-                es.close();
-                sseRef.current = null;
-                void refreshConfigAndData();
-                if (PREVIEWABLE_STATUSES.has(latest.status)) {
-                  notify(`Build finished (${latest.status}).`, 'ok');
+          let finishing = false;
+          const handleFinished = async () => {
+            if (finishing) return;
+            finishing = true;
+            stopSse();
+            const latest = await syncJobState(jobId, false);
+            void refreshConfigAndData();
+            if (PREVIEWABLE_STATUSES.has(latest.status)) {
+              const scorePct = Math.round((Number(latest.diff_report?.judge_score) || 0) * 100);
+              notify(`Build complete — Judge ${scorePct}% (${latest.generated_files.length} files).`, 'ok');
+              setCurrentStep(3);
+            } else if (latest.status === 'failed') {
+              notify(`Build failed: ${latest.error || 'see logs'}`, 'err');
+            }
+          };
+
+          const applyLiveUpdate = (evt: Event) => {
+            try {
+              const raw = (evt as MessageEvent).data;
+              if (!raw) return;
+              const payload = JSON.parse(raw) as {
+                status?: string;
+                current_stage?: string;
+                stage_logs?: string[];
+                error?: string | null;
+              };
+              setJobData((prev) =>
+                prev && prev.job_id === jobId
+                  ? {
+                      ...prev,
+                      status: payload.status || prev.status,
+                      current_stage: payload.current_stage || prev.current_stage,
+                      stage_logs: payload.stage_logs || prev.stage_logs,
+                      error: payload.error ?? prev.error,
+                    }
+                  : prev,
+              );
+              if (payload.current_stage) {
+                const st = payload.current_stage as StageId;
+                if (['ingest', 'refactor', 'validate', 'repair', 'judge', 'sandbox', 'debug', 'package', 'ci_cd', 'done'].includes(st)) {
+                  setSelectedStage(st);
                 }
               }
-            });
+              if (payload.status && !['queued', 'running'].includes(payload.status)) {
+                void handleFinished();
+              }
+            } catch {
+              void syncJobState(jobId, false).then((latest) => {
+                if (!['queued', 'running'].includes(latest.status)) void handleFinished();
+              });
+            }
           };
+
+          const es = new EventSource(`/api/v1/pipeline/jobs/${encodeURIComponent(jobId)}/events`);
+          sseRef.current = es;
+          es.addEventListener('update', applyLiveUpdate);
+          es.addEventListener('stage', applyLiveUpdate);
+          es.addEventListener('complete', () => {
+            void handleFinished();
+          });
+          es.onmessage = applyLiveUpdate;
           es.onerror = () => {
             es.close();
             sseRef.current = null;
           };
+
+          // Safety fallback poll in case SSE is buffered/interrupted by proxy
+          jobPollRef.current = window.setInterval(() => {
+            void syncJobState(jobId, false).then((latest) => {
+              if (!['queued', 'running'].includes(latest.status)) {
+                void handleFinished();
+              }
+            });
+          }, 1500);
         } else if (['awaiting_ci', 'deploying'].includes(data.status)) {
           watchCiStatus(jobId);
         }

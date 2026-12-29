@@ -195,9 +195,9 @@ textarea {
   pointer-events: auto;
   display: flex;
   flex-direction: column;
-  gap: 10px;
-  padding: 14px 18px 0;
-  max-width: 1360px;
+  gap: 6px;
+  padding: 10px 16px 0;
+  max-width: 1380px;
   width: 100%;
   margin: 0 auto;
 }
@@ -206,10 +206,10 @@ textarea {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 12px;
-  flex-wrap: wrap;
-  padding: 9px 12px 9px 14px;
-  border-radius: var(--radius-lg);
+  gap: 10px;
+  flex-wrap: nowrap;
+  padding: 6px 10px 6px 12px;
+  border-radius: 14px;
   border: 1px solid var(--border);
   background: rgba(7, 12, 23, 0.78);
   backdrop-filter: blur(10px);
@@ -268,22 +268,25 @@ textarea {
 .pill-strip {
   display: flex;
   align-items: center;
-  gap: 6px;
-  flex-wrap: wrap;
+  gap: 5px;
+  flex-wrap: nowrap;
+  overflow-x: auto;
+  scrollbar-width: none;
 }
+.pill-strip::-webkit-scrollbar { display: none; }
 
 .pill-btn,
 .pill-link {
   display: inline-flex;
   align-items: center;
-  gap: 6px;
-  min-height: 36px;
-  padding: 0 11px;
-  border-radius: 10px;
+  gap: 5px;
+  min-height: 32px;
+  padding: 0 9px;
+  border-radius: 9px;
   border: 1px solid var(--border);
   background: rgba(15, 23, 42, 0.62);
   color: var(--text);
-  font-size: 12px;
+  font-size: 11.5px;
   font-weight: 500;
   cursor: pointer;
   text-decoration: none;
@@ -331,9 +334,9 @@ textarea {
   position: relative;
   display: grid;
   grid-template-columns: repeat(5, 1fr);
-  gap: 8px;
-  padding: 6px;
-  border-radius: 14px;
+  gap: 6px;
+  padding: 4px;
+  border-radius: 12px;
   border: 1px solid var(--border);
   background: rgba(7, 12, 23, 0.7);
   backdrop-filter: blur(10px);
@@ -343,7 +346,7 @@ textarea {
   position: absolute;
   left: 10%;
   right: 10%;
-  top: 21px;
+  top: 17px;
   height: 2px;
   background: rgba(148, 163, 184, 0.14);
   z-index: 0;
@@ -451,6 +454,7 @@ textarea {
 
 .hud-stage.step2 {
   justify-content: flex-end;
+  padding-bottom: 62px;
 }
 
 .hud-panel {
@@ -472,7 +476,7 @@ textarea {
 
 .hud-panel.dock {
   max-width: 1280px;
-  padding: 14px 18px;
+  padding: 10px 14px;
 }
 
 @keyframes panelEnter {
@@ -802,9 +806,9 @@ textarea {
   pointer-events: auto;
   display: flex;
   flex-direction: column;
-  gap: 6px;
-  padding: 9px 13px 8px;
-  border-radius: 13px;
+  gap: 4px;
+  padding: 6px 12px 5px;
+  border-radius: 11px;
   border: 1px solid var(--border);
   background: rgba(7, 12, 23, 0.74);
   backdrop-filter: blur(10px);
@@ -980,16 +984,16 @@ textarea {
 .stage-chip.selected { outline: 1.5px solid #f8fafc; outline-offset: 1px; }
 
 .log-box {
-  margin: 8px 0 0;
-  padding: 10px 12px;
+  margin: 6px 0 0;
+  padding: 8px 10px;
   border-radius: 10px;
   border: 1px solid var(--border);
   background: rgba(3, 7, 15, 0.85);
   font-family: var(--mono);
-  font-size: 11.5px;
-  line-height: 1.55;
+  font-size: 11px;
+  line-height: 1.48;
   color: #cbd5e1;
-  max-height: 120px;
+  max-height: 82px;
   overflow: auto;
   white-space: pre-wrap;
 }
@@ -1345,7 +1349,12 @@ textarea {
 @keyframes spin { to { transform: rotate(360deg); } }
 
 /* ─── Responsive ─── */
+@media (max-width: 1380px) {
+  .brand-sub { display: none; }
+}
 @media (max-width: 960px) {
+  .command-bar { flex-wrap: wrap; }
+  .pill-strip { flex-wrap: wrap; }
   .upload-grid,
   .dock-grid,
   .rel-grid,
@@ -1362,7 +1371,6 @@ textarea {
     max-height: 170px;
   }
   .step-sub { display: none; }
-  .brand-sub { display: none; }
 }
 @media (max-width: 600px) {
   .mode-grid { grid-template-columns: 1fr; }
