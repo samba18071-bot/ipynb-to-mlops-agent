@@ -3,6 +3,7 @@
 !.env.example
 !.env.selfhost.example
 workspaces/
+frontend/node_modules/
 __pycache__/
 *.pyc
 .pytest_cache/

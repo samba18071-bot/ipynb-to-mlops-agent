@@ -849,6 +849,18 @@ def web_ui() -> HTMLResponse:
     return HTMLResponse(index_path.read_text(encoding="utf-8"))
 
 
+@app.get("/assets/{asset_path:path}")
+def web_assets(asset_path: str) -> FileResponse:
+    assets_root = (STATIC_DIR / "assets").resolve()
+    target = (assets_root / asset_path).resolve()
+    if not target.is_relative_to(assets_root) or not target.is_file():
+        raise HTTPException(status_code=404, detail="Asset not found.")
+    return FileResponse(
+        target,
+        headers={"Cache-Control": "public, max-age=31536000, immutable"},
+    )
+
+
 @app.get("/health", response_model=HealthResponse)
 def health(settings: Settings = Depends(get_settings)) -> HealthResponse:
     return HealthResponse(status="ok", version=settings.app_version)

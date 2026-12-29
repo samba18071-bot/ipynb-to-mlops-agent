@@ -1,3 +1,12 @@
+FROM node:22-slim AS web-builder
+
+WORKDIR /web
+COPY frontend/package.json frontend/package-lock.json ./
+RUN npm ci
+COPY frontend/ ./
+RUN npm run build
+
+
 FROM python:3.11-slim AS builder
 
 WORKDIR /build
@@ -19,7 +28,10 @@ RUN groupadd --gid 10001 appgroup \
     && useradd --uid 10001 --gid appgroup --shell /bin/bash --create-home appuser
 
 COPY --from=builder /install /usr/local
-COPY --chown=appuser:appgroup . .
+COPY --chown=appuser:appgroup app ./app
+COPY --chown=appuser:appgroup src ./src
+COPY --chown=appuser:appgroup pyproject.toml requirements.txt requirements-prod.txt ./
+COPY --from=web-builder --chown=appuser:appgroup /app/static ./app/static
 
 USER appuser
 EXPOSE 8000
