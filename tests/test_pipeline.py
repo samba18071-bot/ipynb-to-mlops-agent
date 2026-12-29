@@ -1830,3 +1830,167 @@ def test_monitoring_summary_and_llm_telemetry(tmp_path: Path) -> None:
             assert "mlops_pipeline_runs_total" in prom
     finally:
         app.dependency_overrides.clear()
+
+
+def test_gcp_cicd_templates_mlops_and_llmops_and_static_cred_block(tmp_path: Path) -> None:
+    import yaml
+    from src.agent.judge import _check_cicd_yaml
+    from src.agent.llmops_judge import _check_llmops_cicd
+
+    test_settings = Settings(
+        workspaces_dir=tmp_path / "workspaces",
+        jobs_db_path=tmp_path / "workspaces" / "jobs.db",
+    )
+    app.dependency_overrides[get_settings] = lambda: test_settings
+    try:
+        # 1) MLOps with all 4 targets (ghcr, azure, aws, gcp)
+        app.dependency_overrides[get_llm_dependency] = lambda: MockLLMClient()
+        with TestClient(app) as client:
+            with SAMPLE_NB_PATH.open("rb") as f:
+                r = client.post(
+                    "/api/v1/pipeline/upload?sync=true",
+                    files={"file": ("sample_notebook.ipynb", f, "application/x-ipynb+json")},
+                    data={"deploy_targets": "ghcr,azure,aws,gcp"},
+                )
+            assert r.status_code == 200
+            yml = (test_settings.workspaces_dir / r.json()["job_id"] / "repo/.github/workflows/ci-cd.yml").read_text(encoding="utf-8")
+            parsed = yaml.safe_load(yml)
+            assert {"publish-ghcr", "build-and-push", "build-and-push-aws", "build-and-push-gcp", "deploy-gcp"} <= set(parsed["jobs"].keys())
+            assert "google-github-actions/auth@v2" in yml
+            assert "google-github-actions/deploy-cloudrun@v2" in yml
+            assert "GCP_WORKLOAD_IDENTITY_PROVIDER" in yml
+
+        # 2) LLMOps with GCP
+        app.dependency_overrides[get_llm_dependency] = lambda: _MockLLMOpsClient()
+        with TestClient(app) as client:
+            r2 = client.post(
+                "/api/v1/pipeline/upload?sync=true",
+                files={"file": ("agent.py", b"x=1\n", "text/x-python")},
+                data={"pipeline_mode": "llmops", "deploy_targets": "ghcr,azure,aws,gcp"},
+            )
+            assert r2.status_code == 200
+            yml2 = (test_settings.workspaces_dir / r2.json()["job_id"] / "repo/.github/workflows/ci-cd.yml").read_text(encoding="utf-8")
+            parsed2 = yaml.safe_load(yml2)
+            assert "deploy-gcp" in parsed2["jobs"]
+            assert "evals/eval_suite.py" in yml2
+
+        # 3) Static GCP keys rejected by both judges
+        bad_yml = "jobs:\n  d:\n    runs-on: ubuntu-latest\n    steps:\n      - uses: google-github-actions/auth@v2\n        with:\n          credentials_json: ${{ secrets.GCP_SA_KEY }}\n"
+        assert _check_cicd_yaml(bad_yml) is not None
+        assert _check_llmops_cicd(bad_yml) is not None
+    finally:
+        app.dependency_overrides.clear()
+
+
+def test_cloud_accounts_link_mask_encrypt_and_isolate(tmp_path: Path) -> None:
+    import sqlite3
+    from app.main import _vault
+
+    test_settings = Settings(
+        workspaces_dir=tmp_path / "workspaces",
+        jobs_db_path=tmp_path / "workspaces" / "jobs.db",
+        auth_mode="required",
+        allow_self_signup=True,
+        secrets_encryption_key="cloud-test-encryption-key",
+    )
+    app.dependency_overrides[get_settings] = lambda: test_settings
+    try:
+        with TestClient(app) as client:
+            a = client.post("/api/v1/auth/register", json={"display_name": "tenant-a"}).json()
+            b = client.post("/api/v1/auth/register", json={"display_name": "tenant-b"}).json()
+            ha = {"X-API-Key": a["api_key"]}
+            hb = {"X-API-Key": b["api_key"]}
+
+            # Validation blocks malformed inputs
+            assert client.post("/api/v1/cloud/accounts/azure", headers=ha, json={"tenant_id": "bad"}).status_code == 422
+            assert client.post("/api/v1/cloud/accounts/aws", headers=ha, json={"role_arn": "not-an-arn", "ecr_repository": "r"}).status_code == 422
+            assert client.post("/api/v1/cloud/accounts/gcp", headers=ha, json={"project_id": "INVALID"}).status_code == 422
+
+            az_id = "11111111-2222-3333-4444-555555555555"
+            assert client.post("/api/v1/cloud/accounts/azure", headers=ha, json={
+                "tenant_id": az_id, "subscription_id": az_id, "client_id": az_id,
+                "acr_name": "myregistry2026", "container_app_name": "my-app", "resource_group": "my-rg",
+            }).status_code == 200
+            assert client.post("/api/v1/cloud/accounts/aws", headers=ha, json={
+                "role_arn": "arn:aws:iam::123456789012:role/gh-oidc",
+                "region": "us-east-1", "ecr_repository": "mlops-svc",
+            }).status_code == 200
+            assert client.post("/api/v1/cloud/accounts/gcp", headers=ha, json={
+                "project_id": "my-gcp-proj", "region": "us-central1",
+                "workload_identity_provider": "projects/12345/locations/global/workloadIdentityPools/gh/providers/p1",
+                "service_account_email": "gh@my-gcp-proj.iam.gserviceaccount.com",
+                "artifact_registry_repo": "mlops-repo", "cloud_run_service": "mlops-svc",
+            }).status_code == 200
+
+            # DB stores ciphertext only
+            conn = sqlite3.connect(str(test_settings.jobs_db_path))
+            raw_rows = conn.execute("SELECT ciphertext FROM tenant_secrets").fetchall()
+            conn.close()
+            assert len(raw_rows) == 3
+            assert all(az_id not in r[0] and "123456789012" not in r[0] for r in raw_rows)
+
+            # Simulate restart clearing memory cache
+            _vault.reset()
+            acc_a = client.get("/api/v1/cloud/accounts", headers=ha)
+            assert acc_a.status_code == 200
+            assert az_id not in acc_a.text
+            assert all(item["connected"] is True for item in acc_a.json()["accounts"])
+
+            # Tenant B is completely isolated
+            acc_b = client.get("/api/v1/cloud/accounts", headers=hb).json()["accounts"]
+            assert all(item["connected"] is False for item in acc_b)
+
+            # Unlink GCP
+            assert client.delete("/api/v1/cloud/accounts/gcp", headers=ha).status_code == 200
+            gcp_after = next(x for x in client.get("/api/v1/cloud/accounts", headers=ha).json()["accounts"] if x["provider"] == "gcp")
+            assert gcp_after["connected"] is False
+    finally:
+        app.dependency_overrides.clear()
+
+
+def test_sync_cloud_config_to_github_sealed_box() -> None:
+    import base64
+    from nacl.public import PrivateKey, SealedBox
+    from src.packaging.git_ops import sync_cloud_config_to_github
+
+    priv = PrivateKey.generate()
+    pub_b64 = base64.b64encode(bytes(priv.public_key)).decode("utf-8")
+
+    captured_secrets: dict[str, str] = {}
+    captured_vars: dict[str, str] = {}
+
+    fake = MagicMock()
+    fake.__enter__.return_value = fake
+    fake.get.return_value = MagicMock(status_code=200, json=lambda: {"key_id": "k1", "key": pub_b64}, raise_for_status=lambda: None)
+
+    def _put(url, json=None):
+        captured_secrets[url.rsplit("/", 1)[-1]] = json["encrypted_value"]
+        return MagicMock(status_code=201, raise_for_status=lambda: None)
+
+    def _post(url, json=None):
+        if json["name"] == "GCP_REGION":
+            return MagicMock(status_code=409)
+        captured_vars[json["name"]] = json["value"]
+        return MagicMock(status_code=201, raise_for_status=lambda: None)
+
+    def _patch(url, json=None):
+        captured_vars[json["name"]] = json["value"]
+        return MagicMock(status_code=204, raise_for_status=lambda: None)
+
+    fake.put.side_effect = _put
+    fake.post.side_effect = _post
+    fake.patch.side_effect = _patch
+
+    with patch("src.packaging.git_ops.httpx.Client", return_value=fake):
+        res = sync_cloud_config_to_github(
+            "ghp_fake",
+            "acme/repo",
+            {"GCP_SERVICE_ACCOUNT": "gh@my-proj.iam.gserviceaccount.com"},
+            {"GCP_PROJECT_ID": "my-proj", "GCP_REGION": "us-central1"},
+        )
+
+    assert res["secrets_synced"] == ["GCP_SERVICE_ACCOUNT"]
+    assert res["variables_synced"] == ["GCP_PROJECT_ID", "GCP_REGION"]
+    assert captured_vars == {"GCP_PROJECT_ID": "my-proj", "GCP_REGION": "us-central1"}
+    decrypted = SealedBox(priv).decrypt(base64.b64decode(captured_secrets["GCP_SERVICE_ACCOUNT"])).decode("utf-8")
+    assert decrypted == "gh@my-proj.iam.gserviceaccount.com"

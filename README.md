@@ -86,16 +86,19 @@ pytest -v
 - `POST /api/v1/pipeline/jobs/{job_id}/deploy` — Push to a GitHub branch and open a PR (supports `gate_on_ci=true` and `auto_debug=true`)
 - `POST /api/v1/pipeline/jobs/{job_id}/ci-debug` — Trigger the self-healing GitHub Actions PR auto-debugger on a failed PR branch
 
-## Multi-Cloud CI/CD Targets (GitHub GHCR, Azure & AWS)
+## Multi-Cloud CI/CD Targets (GitHub GHCR, Azure, AWS & GCP)
 
-Select any combination of deployment targets (`deploy_targets=ghcr,azure,aws`) when uploading a notebook:
-- **PR runs (`pull_request`)** always execute `test` (`pytest -v`) safely without deploying.
-- **Merging to `main` (`push` / `workflow_dispatch`)** runs `test` followed by all selected build & deploy jobs:
-  - **GitHub Packages (`ghcr`):** Publishes `ghcr.io/<owner>/<repo>:<sha>` using the built-in `GITHUB_TOKEN` (`packages: write`) — zero extra secrets needed.
-  - **Azure Container Apps (`azure`):** OIDC (`azure/login@v2`) → ACR → Container Apps update (`environment: production`).
+Click **Cloud Accounts** in the top bar to link your **Azure**, **AWS**, and/or **GCP** accounts via **passwordless OIDC federation** (encrypted per tenant in `tenant_secrets`). With GitHub connected, click **Sync to GitHub Repo** to encrypt and upload secrets (via libsodium `SealedBox`) + Actions variables directly into your repo.
+
+Select any combination of deployment targets (`deploy_targets=ghcr,azure,aws,gcp`) when uploading:
+- **PR runs (`pull_request`)** always execute `test` (plus `eval_suite.py` in LLMOps mode) safely without deploying.
+- **Merging to `main` (`push` / `workflow_dispatch`)** runs tests followed by all selected build & deploy jobs:
+  - **GitHub Packages (`ghcr`):** Publishes `ghcr.io/<owner>/<repo>:<sha>` using `GITHUB_TOKEN` (`packages: write`) — zero extra secrets needed.
+  - **Azure Container Apps (`azure`):** OIDC (`azure/login@v2`) → ACR → Container Apps update + `/health` gate (`environment: production`).
   - **AWS App Runner / ECR (`aws`):** OIDC (`aws-actions/configure-aws-credentials@v4`) → ECR → App Runner update (`environment: production`).
-    - **Secrets:** `AWS_ROLE_ARN` (IAM role with GitHub OIDC trust policy, ECR push, and App Runner update permissions)
-    - **Variables:** `AWS_REGION`, `AWS_ECR_REPOSITORY`, `AWS_APPRUNNER_SERVICE_ARN`
+    - **Secrets:** `AWS_ROLE_ARN` · **Variables:** `AWS_REGION`, `AWS_ECR_REPOSITORY`, `AWS_APPRUNNER_SERVICE_ARN`
+  - **GCP Cloud Run / Artifact Registry (`gcp`):** Workload Identity Federation OIDC (`google-github-actions/auth@v2`) → Artifact Registry → Cloud Run deploy + `/health` gate (`environment: production`).
+    - **Secrets:** `GCP_WORKLOAD_IDENTITY_PROVIDER`, `GCP_SERVICE_ACCOUNT` · **Variables:** `GCP_PROJECT_ID`, `GCP_REGION`, `GCP_ARTIFACT_REGISTRY_REPO`, `GCP_CLOUD_RUN_SERVICE`
 
 ## Configuring Azure OIDC & GitHub Actions
 

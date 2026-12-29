@@ -66,7 +66,7 @@ def _check_llmops_cicd(text: str) -> str | None:
         return ".github/workflows/ci-cd.yml must define a valid jobs mapping."
     if "evals/eval_suite.py" not in text:
         return ".github/workflows/ci-cd.yml must run the evals/eval_suite.py LLMOps evaluation gate."
-    if "AZURE_CREDENTIALS" in text or "AWS_SECRET_ACCESS_KEY" in text:
+    if any(tok in text for tok in ("AZURE_CREDENTIALS", "AWS_SECRET_ACCESS_KEY", "GCP_SA_KEY", "credentials_json")):
         return ".github/workflows/ci-cd.yml must use OIDC, never static cloud credentials."
     return None
 

@@ -115,6 +115,7 @@ class DeployRequest(BaseModel):
     pr_title: str | None = None
     gate_on_ci: bool = True
     auto_debug: bool = True
+    sync_cloud_config: bool = False
 
 
 class CIDebugResponse(BaseModel):

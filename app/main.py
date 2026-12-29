@@ -57,6 +57,14 @@ from src.auth import (
     hash_api_key,
 )
 from src.config import Settings, get_settings
+from src.cloud_connectors import (
+    AWSCloudLinkRequest,
+    AzureCloudLinkRequest,
+    CLOUD_PROVIDERS,
+    GCPCloudLinkRequest,
+    build_github_actions_payload,
+    summarize_cloud_config,
+)
 from src.ingestion.parser import NotebookIngestionError, parse_notebook_bytes
 from src.ingestion.pickle_inspector import parse_pickle_bytes
 from src.ingestion.project_inspector import parse_project_zip_bytes
@@ -67,6 +75,7 @@ from src.packaging.git_ops import (
     get_branch_ci_status,
     merge_pull_request,
     publish_workspace_to_github,
+    sync_cloud_config_to_github,
     verify_github_connection,
 )
 from src.packaging.job_store import JobStore
@@ -82,7 +91,7 @@ from src.queue import RedisJobQueue
 
 STATIC_DIR = Path(__file__).resolve().parent / "static"
 APP_NAME_RE = re.compile(r"^[a-zA-Z0-9][a-zA-Z0-9_-]{0,48}$")
-ALLOWED_DEPLOY_TARGETS = {"azure", "aws", "ghcr"}
+ALLOWED_DEPLOY_TARGETS = {"azure", "aws", "gcp", "ghcr"}
 ALLOWED_EXTENSIONS = (".ipynb", ".pkl", ".zip")
 ALLOWED_LLMOPS_EXTENSIONS = (".ipynb", ".py", ".zip", ".pkl")
 ALLOWED_PIPELINE_MODES = {"mlops", "llmops"}
@@ -356,7 +365,7 @@ def _parse_deploy_targets(raw: str) -> list[str]:
     invalid = [t for t in items if t not in ALLOWED_DEPLOY_TARGETS]
     if invalid:
         raise ValueError(
-            f"Unsupported deploy target(s): {', '.join(invalid)}. Allowed: azure, aws, ghcr."
+            f"Unsupported deploy target(s): {', '.join(invalid)}. Allowed: azure, aws, gcp, ghcr."
         )
     return list(dict.fromkeys(items))
 
@@ -1077,6 +1086,112 @@ def disconnect_github(
     return {"connected": False}
 
 
+def _validate_cloud_provider(provider: str) -> str:
+    p = (provider or "").strip().lower()
+    if p not in CLOUD_PROVIDERS:
+        raise HTTPException(
+            status_code=400,
+            detail=f"Unsupported cloud provider '{provider}'. Allowed: azure, aws, gcp.",
+        )
+    return p
+
+
+@app.get("/api/v1/cloud/accounts")
+def list_cloud_accounts(
+    principal: TenantPrincipal = Depends(get_current_principal),
+    settings: Settings = Depends(get_settings),
+    store: JobStore = Depends(get_job_store),
+) -> dict[str, Any]:
+    """Return masked connection summaries for the tenant's linked Azure, AWS, and GCP OIDC accounts."""
+    accounts = []
+    for p in CLOUD_PROVIDERS:
+        cfg = _vault.get_cloud(
+            principal.tenant_id, p, store=store, enc_key=settings.secrets_encryption_key
+        )
+        accounts.append(summarize_cloud_config(p, cfg))
+    return {"accounts": accounts}
+
+
+@app.post("/api/v1/cloud/accounts/{provider}")
+def link_cloud_account(
+    provider: str,
+    payload: dict[str, Any],
+    principal: TenantPrincipal = Depends(get_current_principal),
+    settings: Settings = Depends(get_settings),
+    store: JobStore = Depends(get_job_store),
+    obj_store: ObjectStore = Depends(get_object_store),
+) -> dict[str, Any]:
+    """Validate and store a tenant's OIDC cloud account configuration (encrypted at rest when configured)."""
+    p = _validate_cloud_provider(provider)
+    model_cls = {
+        "azure": AzureCloudLinkRequest,
+        "aws": AWSCloudLinkRequest,
+        "gcp": GCPCloudLinkRequest,
+    }[p]
+    try:
+        validated = model_cls.model_validate(payload)
+    except Exception as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+    cfg = validated.model_dump()
+    _vault.set_cloud(
+        principal.tenant_id, p, cfg, store=store, enc_key=settings.secrets_encryption_key
+    )
+    _snapshot_sqlite_to_object_store(store, obj_store)
+    return summarize_cloud_config(p, cfg)
+
+
+@app.delete("/api/v1/cloud/accounts/{provider}")
+def unlink_cloud_account(
+    provider: str,
+    principal: TenantPrincipal = Depends(get_current_principal),
+    settings: Settings = Depends(get_settings),
+    store: JobStore = Depends(get_job_store),
+    obj_store: ObjectStore = Depends(get_object_store),
+) -> dict[str, Any]:
+    p = _validate_cloud_provider(provider)
+    _vault.clear_cloud(
+        principal.tenant_id, p, store=store, enc_key=settings.secrets_encryption_key
+    )
+    _snapshot_sqlite_to_object_store(store, obj_store)
+    return {"provider": p, "connected": False}
+
+
+@app.post("/api/v1/cloud/accounts/{provider}/sync-github")
+def sync_cloud_account_to_github(
+    provider: str,
+    principal: TenantPrincipal = Depends(get_current_principal),
+    settings: Settings = Depends(get_settings),
+    store: JobStore = Depends(get_job_store),
+) -> dict[str, Any]:
+    """Encrypt and sync a linked Azure/AWS/GCP OIDC configuration to the tenant's GitHub repository."""
+    p = _validate_cloud_provider(provider)
+    cfg = _vault.get_cloud(
+        principal.tenant_id, p, store=store, enc_key=settings.secrets_encryption_key
+    )
+    if not cfg:
+        raise HTTPException(status_code=404, detail=f"No {p.upper()} account linked for this workspace.")
+    token, repo, _, _, _ = _resolve_github_config(principal, settings, store=store)
+    if not _has_secret(token) or not repo:
+        raise HTTPException(status_code=400, detail="Connect GitHub first before syncing cloud config.")
+    assert token is not None
+
+    secrets_map, vars_map = build_github_actions_payload(p, cfg)
+    try:
+        result = sync_cloud_config_to_github(token, repo, secrets_map, vars_map)
+    except httpx.HTTPStatusError as exc:
+        raise HTTPException(
+            status_code=502,
+            detail=f"GitHub Actions config sync returned HTTP {exc.response.status_code}. Check PAT Secrets & Variables permissions.",
+        ) from exc
+    except httpx.HTTPError as exc:
+        raise HTTPException(
+            status_code=502,
+            detail=f"GitHub config sync failed: {type(exc).__name__}",
+        ) from exc
+    return {"provider": p, "repo": repo, **result}
+
+
 @app.get("/api/v1/pipeline/graph")
 def pipeline_graph(mode: str = Query(default="mlops")) -> dict[str, str]:
     """Return the compiled LangGraph Mermaid flowchart for mlops or llmops."""
@@ -1580,6 +1695,19 @@ def deploy_job_to_github(
 
     branch_name = payload.branch_name or f"mlops/job-{job_id}"
     pr_title = payload.pr_title or f"chore(mlops): scaffold service for job {job_id}"
+
+    if payload.sync_cloud_config:
+        for p in CLOUD_PROVIDERS:
+            cfg = _vault.get_cloud(
+                principal.tenant_id, p, store=store, enc_key=settings.secrets_encryption_key
+            )
+            if not cfg:
+                continue
+            try:
+                sec_map, var_map = build_github_actions_payload(p, cfg)
+                sync_cloud_config_to_github(token, repo, sec_map, var_map)
+            except Exception as exc:
+                log_json_event("cloud_sync_warning", job_id=job_id, provider=p, error=type(exc).__name__)
 
     try:
         result = publish_workspace_to_github(

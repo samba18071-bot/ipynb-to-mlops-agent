@@ -91,6 +91,7 @@ class TenantSecretsVault:
         self._lock = threading.Lock()
         self._llm: dict[str, dict[str, Any]] = {}
         self._github: dict[str, dict[str, Any]] = {}
+        self._clouds: dict[tuple[str, str], dict[str, Any]] = {}
 
     def _persist_set(
         self,
@@ -264,10 +265,55 @@ class TenantSecretsVault:
             self._github.pop(tenant_id, None)
         self._persist_delete(tenant_id, "github", store, enc_key)
 
+    def set_cloud(
+        self,
+        tenant_id: str,
+        provider: str,
+        config: dict[str, Any],
+        store: JobStore | None = None,
+        enc_key: SecretStr | None = None,
+    ) -> None:
+        p = provider.lower().strip()
+        with self._lock:
+            self._clouds[(tenant_id, p)] = dict(config)
+        self._persist_set(tenant_id, f"cloud_{p}", {k: str(v) for k, v in config.items()}, store, enc_key)
+
+    def get_cloud(
+        self,
+        tenant_id: str,
+        provider: str,
+        store: JobStore | None = None,
+        enc_key: SecretStr | None = None,
+    ) -> dict[str, Any] | None:
+        p = provider.lower().strip()
+        with self._lock:
+            entry = self._clouds.get((tenant_id, p))
+            if entry:
+                return dict(entry)
+        persisted = self._persist_get(tenant_id, f"cloud_{p}", store, enc_key)
+        if persisted:
+            with self._lock:
+                self._clouds[(tenant_id, p)] = dict(persisted)
+            return dict(persisted)
+        return None
+
+    def clear_cloud(
+        self,
+        tenant_id: str,
+        provider: str,
+        store: JobStore | None = None,
+        enc_key: SecretStr | None = None,
+    ) -> None:
+        p = provider.lower().strip()
+        with self._lock:
+            self._clouds.pop((tenant_id, p), None)
+        self._persist_delete(tenant_id, f"cloud_{p}", store, enc_key)
+
     def reset(self) -> None:
         with self._lock:
             self._llm.clear()
             self._github.clear()
+            self._clouds.clear()
 
 
 class SlidingWindowRateLimiter:

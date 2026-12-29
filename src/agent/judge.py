@@ -128,9 +128,14 @@ def _check_cicd_yaml(cicd_text: str) -> str | None:
     if not isinstance(jobs, dict):
         return ".github/workflows/ci-cd.yml must define a 'jobs' mapping."
 
-    has_static_creds = "AZURE_CREDENTIALS" in cicd_text or "AWS_SECRET_ACCESS_KEY" in cicd_text
+    has_static_creds = (
+        "AZURE_CREDENTIALS" in cicd_text
+        or "AWS_SECRET_ACCESS_KEY" in cicd_text
+        or "GCP_SA_KEY" in cicd_text
+    )
     has_azure_login = False
     has_aws_oidc = False
+    has_gcp_oidc = False
     has_ghcr_publish = False
     for job in jobs.values():
         if not isinstance(job, dict):
@@ -152,12 +157,17 @@ def _check_cicd_yaml(cicd_text: str) -> str | None:
                     has_aws_oidc = True
                 elif isinstance(step_with, dict) and "aws-access-key-id" in step_with:
                     has_static_creds = True
+            elif uses.startswith("google-github-actions/auth@"):
+                if isinstance(step_with, dict) and "workload_identity_provider" in step_with:
+                    has_gcp_oidc = True
+                elif isinstance(step_with, dict) and "credentials_json" in step_with:
+                    has_static_creds = True
             elif uses.startswith("docker/login-action@"):
                 if isinstance(step_with, dict) and step_with.get("registry") == "ghcr.io":
                     has_ghcr_publish = True
 
     if has_static_creds:
-        return ".github/workflows/ci-cd.yml must use OIDC federated credentials, not static AZURE_CREDENTIALS or AWS_SECRET_ACCESS_KEY."
+        return ".github/workflows/ci-cd.yml must use OIDC federated credentials, not static AZURE_CREDENTIALS, AWS_SECRET_ACCESS_KEY, or GCP credentials_json."
 
     top_perms = doc.get("permissions") or {}
     has_oidc_perm = (
@@ -174,10 +184,12 @@ def _check_cicd_yaml(cicd_text: str) -> str | None:
     )
     valid_azure = has_oidc_perm and has_azure_login and has_prod_env
     valid_aws = has_oidc_perm and has_aws_oidc and has_prod_env
-    if not (valid_azure or valid_aws or has_ghcr_publish):
+    valid_gcp = has_oidc_perm and has_gcp_oidc and has_prod_env
+    if not (valid_azure or valid_aws or valid_gcp or has_ghcr_publish):
         return (
-            ".github/workflows/ci-cd.yml must configure Azure OIDC (id-token: write, "
-            "azure/login@v2), AWS OIDC (role-to-assume), or GHCR publishing and a manual approval gate (environment: production)."
+            ".github/workflows/ci-cd.yml must configure Azure OIDC (azure/login@v2), "
+            "AWS OIDC (role-to-assume), GCP Workload Identity OIDC (workload_identity_provider), "
+            "or GHCR publishing with a manual approval gate (environment: production)."
         )
     return None
 

@@ -354,3 +354,64 @@ def commit_files_to_branch(
             if commit_info.get("sha"):
                 latest_sha = str(commit_info["sha"])
     return latest_sha
+
+
+def _encrypt_github_secret(public_key_b64: str, secret_value: str) -> str:
+    import importlib
+
+    enc_mod = importlib.import_module("nacl.encoding")
+    pub_mod = importlib.import_module("nacl.public")
+    pub_key = pub_mod.PublicKey(public_key_b64.encode("utf-8"), enc_mod.Base64Encoder())
+    sealed_box = pub_mod.SealedBox(pub_key)
+    encrypted = sealed_box.encrypt(secret_value.encode("utf-8"))
+    return base64.b64encode(encrypted).decode("utf-8")
+
+
+def sync_cloud_config_to_github(
+    github_token: SecretStr | str,
+    github_repo: str,
+    secrets_map: dict[str, str],
+    variables_map: dict[str, str],
+) -> dict[str, list[str]]:
+    """Encrypt and upload OIDC secrets + repository variables to a linked GitHub repository."""
+    validate_repo_and_branch(github_repo, "main")
+    api_base = f"https://api.github.com/repos/{github_repo}"
+    synced_secrets: list[str] = []
+    synced_vars: list[str] = []
+
+    with httpx.Client(timeout=20.0, headers=_headers(github_token)) as client:
+        if secrets_map:
+            pk_resp = client.get(f"{api_base}/actions/secrets/public-key")
+            pk_resp.raise_for_status()
+            pk_data = pk_resp.json()
+            key_id = str(pk_data["key_id"])
+            key_b64 = str(pk_data["key"])
+            for name, val in sorted(secrets_map.items()):
+                if not val:
+                    continue
+                encrypted_value = _encrypt_github_secret(key_b64, val)
+                put_resp = client.put(
+                    f"{api_base}/actions/secrets/{quote(name, safe='')}",
+                    json={"encrypted_value": encrypted_value, "key_id": key_id},
+                )
+                put_resp.raise_for_status()
+                synced_secrets.append(name)
+
+        for name, val in sorted(variables_map.items()):
+            if not val:
+                continue
+            post_resp = client.post(
+                f"{api_base}/actions/variables",
+                json={"name": name, "value": val},
+            )
+            if post_resp.status_code == 409:
+                patch_resp = client.patch(
+                    f"{api_base}/actions/variables/{quote(name, safe='')}",
+                    json={"name": name, "value": val},
+                )
+                patch_resp.raise_for_status()
+            else:
+                post_resp.raise_for_status()
+            synced_vars.append(name)
+
+    return {"secrets_synced": synced_secrets, "variables_synced": synced_vars}

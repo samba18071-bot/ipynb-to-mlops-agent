@@ -434,8 +434,17 @@
       box-shadow: 0 0 0 3px rgba(99, 145, 255, 0.18);
     }
 
-    .target-grid { display: grid; grid-template-columns: repeat(3, 1fr); gap: 8px; margin-top: 6px; }
+    .target-grid { display: grid; grid-template-columns: repeat(2, 1fr); gap: 8px; margin-top: 6px; }
     @media (max-width: 520px) { .target-grid { grid-template-columns: 1fr; } }
+    .cloud-tabs { display: grid; grid-template-columns: repeat(3, 1fr); gap: 8px; margin-bottom: 14px; }
+    .cloud-tab {
+      min-height: 38px; border-radius: var(--radius-sm); border: 1px solid var(--border);
+      background: var(--bg); color: var(--muted); font-size: 12.5px; font-weight: 700; cursor: pointer;
+    }
+    .cloud-tab.active { border-color: var(--accent); background: rgba(99, 145, 255, 0.16); color: #fff; }
+    .cloud-pane { display: none; }
+    .cloud-pane.active { display: block; }
+    .card.modal.cloud-modal { max-width: 600px; width: 95%; max-height: 90vh; overflow-y: auto; }
     .target-card {
       padding: 10px;
       border-radius: var(--radius-sm);
@@ -1130,6 +1139,10 @@
               <strong>AWS OIDC</strong>
               <span>ECR + App Runner</span>
             </button>
+            <button type="button" class="target-card" data-target="gcp" id="cardGcp">
+              <strong>GCP Cloud Run</strong>
+              <span>Workload Identity OIDC</span>
+            </button>
           </div>
           <label class="switch-row">
             <span>Run isolated Docker sandbox smoke tests</span>
@@ -1309,6 +1322,11 @@
               Auto-debug failed PR checks (max 2 retries)
             </label>
             <label class="check-row">
+              <input type="checkbox" id="syncCloudCfg" checked />
+              Sync linked Azure / AWS / GCP OIDC config to GitHub repo
+            </label>
+            <div class="muted" id="linkedCloudsHint" style="font-size:11.5px;margin-top:4px;"></div>
+            <label class="check-row">
               <input type="checkbox" id="prConfirm" />
               I confirm pushing this reviewed repo.
             </label>
@@ -1454,6 +1472,69 @@
     </div>
   </div>
 
+  <!-- Cloud Accounts Modal (Azure / AWS / GCP OIDC) -->
+  <div class="modal-backdrop" id="cloudModal">
+    <div class="card modal cloud-modal">
+      <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:10px;">
+        <h3 style="margin:0;">Link Cloud Accounts (OIDC · No Static Keys)</h3>
+        <button type="button" class="btn sm" id="cloudCloseBtn">Close</button>
+      </div>
+      <p class="muted" style="margin-top:0;">Link your Azure, AWS, or GCP federated OIDC deployment target per workspace. Values are encrypted at rest and can be synced directly to your connected GitHub repository's Actions Secrets & Variables.</p>
+      <div class="cloud-tabs">
+        <button type="button" class="cloud-tab active" data-cloud="azure">Azure</button>
+        <button type="button" class="cloud-tab" data-cloud="aws">AWS</button>
+        <button type="button" class="cloud-tab" data-cloud="gcp">GCP</button>
+      </div>
+
+      <div class="cloud-pane active" id="paneAzure">
+        <div class="muted" id="statusAzure" style="margin-bottom:8px;">Not linked</div>
+        <label class="field">Entra Tenant ID (UUID) <input type="text" id="azTenantId" placeholder="00000000-0000-0000-0000-000000000000" /></label>
+        <label class="field">Subscription ID (UUID) <input type="text" id="azSubId" placeholder="00000000-0000-0000-0000-000000000000" /></label>
+        <label class="field">OIDC App Client ID (UUID) <input type="text" id="azClientId" placeholder="00000000-0000-0000-0000-000000000000" /></label>
+        <div class="mon-grid" style="margin-bottom:0;">
+          <label class="field">ACR Name <input type="text" id="azAcr" placeholder="mymlregistry2026" /></label>
+          <label class="field">Resource Group <input type="text" id="azRg" placeholder="my-ml-rg" /></label>
+        </div>
+        <div class="mon-grid" style="margin-bottom:0;">
+          <label class="field">Container App Name <input type="text" id="azApp" placeholder="mlops-service-app" /></label>
+          <label class="field">Location <input type="text" id="azLoc" value="centralindia" /></label>
+        </div>
+      </div>
+
+      <div class="cloud-pane" id="paneAws">
+        <div class="muted" id="statusAws" style="margin-bottom:8px;">Not linked</div>
+        <label class="field">IAM Role ARN (GitHub OIDC Trust) <input type="text" id="awsRoleArn" placeholder="arn:aws:iam::123456789012:role/github-mlops-oidc" /></label>
+        <div class="mon-grid" style="margin-bottom:0;">
+          <label class="field">AWS Region <input type="text" id="awsRegion" value="us-east-1" /></label>
+          <label class="field">ECR Repository <input type="text" id="awsEcr" placeholder="mlops-service" /></label>
+        </div>
+        <label class="field">App Runner Service ARN (optional) <input type="text" id="awsAppRunner" placeholder="arn:aws:apprunner:us-east-1:123456789012:service/..." /></label>
+      </div>
+
+      <div class="cloud-pane" id="paneGcp">
+        <div class="muted" id="statusGcp" style="margin-bottom:8px;">Not linked</div>
+        <div class="mon-grid" style="margin-bottom:0;">
+          <label class="field">GCP Project ID <input type="text" id="gcpProject" placeholder="my-mlops-project" /></label>
+          <label class="field">Region <input type="text" id="gcpRegion" value="us-central1" /></label>
+        </div>
+        <label class="field">Workload Identity Provider <input type="text" id="gcpWif" placeholder="projects/123456789/locations/global/workloadIdentityPools/gh-pool/providers/gh-prov" /></label>
+        <label class="field">Service Account Email <input type="text" id="gcpSa" placeholder="github-deploy@my-mlops-project.iam.gserviceaccount.com" /></label>
+        <div class="mon-grid" style="margin-bottom:0;">
+          <label class="field">Artifact Registry Repo <input type="text" id="gcpRepo" value="mlops-repo" /></label>
+          <label class="field">Cloud Run Service <input type="text" id="gcpSvc" value="mlops-service" /></label>
+        </div>
+      </div>
+
+      <div class="err-box" id="cloudError"></div>
+      <div class="ok-text" id="cloudMsg" style="margin-top:6px;"></div>
+      <div style="display:flex;gap:8px;margin-top:14px;justify-content:flex-end;flex-wrap:wrap;">
+        <button type="button" class="btn danger" id="cloudUnlinkBtn" style="margin-right:auto;display:none;">Disconnect</button>
+        <button type="button" class="btn" id="cloudSyncBtn">Sync to GitHub Repo</button>
+        <button type="button" class="btn primary" id="cloudSaveBtn">Save Account</button>
+      </div>
+    </div>
+  </div>
+
   <!-- Live Monitoring Modal (MLOps & LLMOps) -->
   <div class="modal-backdrop" id="monitorModal">
     <div class="card modal mon-modal">
@@ -1546,6 +1627,8 @@
     let currentStep = 1;
     let maxUnlockedStep = 1;
     let selectedMode = "mlops";
+    let activeCloudTab = "azure";
+    let cloudAccounts = [];
     let monPollTimer = null;
     let selectedFile = null;
     let selectedTargets = new Set(["ghcr", "azure"]);
@@ -1725,6 +1808,13 @@
         : "Connect GitHub";
       ghBtn.addEventListener("click", openGithubModal);
       pills.appendChild(ghBtn);
+
+      const linkedCount = (cloudAccounts || []).filter((a) => a.connected).length;
+      const cloudBtn = el("button", "pill-btn" + (linkedCount ? " connected" : " neutral"));
+      cloudBtn.type = "button";
+      cloudBtn.textContent = linkedCount ? "Clouds (" + linkedCount + ")" : "Cloud Accounts";
+      cloudBtn.addEventListener("click", openCloudModal);
+      pills.appendChild(cloudBtn);
 
       if (appConfig.auth_mode === "required" || appConfig.tenant_id) {
         const userBtn = el(
@@ -2478,6 +2568,60 @@
       }
     }
 
+    async function loadCloudAccounts() {
+      if (appConfig.auth_mode === "required" && !appConfig.authenticated) {
+        cloudAccounts = [];
+        return;
+      }
+      const res = await fetch("/api/v1/cloud/accounts");
+      if (!res.ok) return;
+      const data = await res.json();
+      cloudAccounts = data.accounts || [];
+      renderPills();
+      renderCloudTabState();
+      const linkedNames = cloudAccounts.filter((a) => a.connected).map((a) => a.provider.toUpperCase());
+      const hint = document.getElementById("linkedCloudsHint");
+      if (hint) {
+        hint.textContent = linkedNames.length
+          ? "Linked OIDC accounts: " + linkedNames.join(", ")
+          : "No cloud accounts linked yet — click 'Cloud Accounts' in top bar to link Azure, AWS, or GCP.";
+      }
+    }
+
+    function renderCloudTabState() {
+      document.querySelectorAll(".cloud-tab").forEach((t) => t.classList.toggle("active", t.dataset.cloud === activeCloudTab));
+      document.getElementById("paneAzure").classList.toggle("active", activeCloudTab === "azure");
+      document.getElementById("paneAws").classList.toggle("active", activeCloudTab === "aws");
+      document.getElementById("paneGcp").classList.toggle("active", activeCloudTab === "gcp");
+      const acc = (cloudAccounts || []).find((a) => a.provider === activeCloudTab);
+      const connected = Boolean(acc && acc.connected);
+      document.getElementById("cloudUnlinkBtn").style.display = connected ? "inline-flex" : "none";
+      document.getElementById("cloudSyncBtn").disabled = !connected || !appConfig.github_configured;
+      if (activeCloudTab === "azure") {
+        const d = (acc && acc.details) || {};
+        document.getElementById("statusAzure").textContent = connected
+          ? "Linked · ACR: " + d.acr_name + " · App: " + d.container_app_name + " (" + d.client_id_masked + ")"
+          : "Not linked";
+      } else if (activeCloudTab === "aws") {
+        const d = (acc && acc.details) || {};
+        document.getElementById("statusAws").textContent = connected
+          ? "Linked · " + d.region + " · ECR: " + d.ecr_repository + " (" + d.role_arn_masked + ")"
+          : "Not linked";
+      } else {
+        const d = (acc && acc.details) || {};
+        document.getElementById("statusGcp").textContent = connected
+          ? "Linked · " + d.project_id + " · Cloud Run: " + d.cloud_run_service
+          : "Not linked";
+      }
+    }
+
+    function openCloudModal() {
+      document.getElementById("cloudError").textContent = "";
+      document.getElementById("cloudMsg").textContent = "";
+      document.getElementById("cloudModal").classList.add("open");
+      loadCloudAccounts();
+    }
+
     async function loadConfigAndGraph() {
       const [cfgRes, graphRes] = await Promise.all([
         fetch("/api/v1/pipeline/config"),
@@ -2688,6 +2832,71 @@
     document.getElementById("modeLlmopsBtn").addEventListener("click", () => setPipelineMode("llmops"));
     document.getElementById("closeMonBtn").addEventListener("click", closeMonitorModal);
     document.getElementById("refreshMonBtn").addEventListener("click", refreshMonitoring);
+    document.getElementById("cloudCloseBtn").addEventListener("click", () => document.getElementById("cloudModal").classList.remove("open"));
+    document.querySelectorAll(".cloud-tab").forEach((tab) => {
+      tab.addEventListener("click", () => {
+        activeCloudTab = tab.dataset.cloud;
+        document.getElementById("cloudError").textContent = "";
+        document.getElementById("cloudMsg").textContent = "";
+        renderCloudTabState();
+      });
+    });
+    document.getElementById("cloudSaveBtn").addEventListener("click", async () => {
+      const err = document.getElementById("cloudError");
+      const msg = document.getElementById("cloudMsg");
+      err.textContent = ""; msg.textContent = "";
+      let payload = {};
+      if (activeCloudTab === "azure") {
+        payload = {
+          tenant_id: document.getElementById("azTenantId").value.trim(),
+          subscription_id: document.getElementById("azSubId").value.trim(),
+          client_id: document.getElementById("azClientId").value.trim(),
+          acr_name: document.getElementById("azAcr").value.trim(),
+          container_app_name: document.getElementById("azApp").value.trim(),
+          resource_group: document.getElementById("azRg").value.trim(),
+          location: document.getElementById("azLoc").value.trim() || "centralindia",
+        };
+      } else if (activeCloudTab === "aws") {
+        payload = {
+          role_arn: document.getElementById("awsRoleArn").value.trim(),
+          region: document.getElementById("awsRegion").value.trim() || "us-east-1",
+          ecr_repository: document.getElementById("awsEcr").value.trim(),
+          apprunner_service_arn: document.getElementById("awsAppRunner").value.trim(),
+        };
+      } else {
+        payload = {
+          project_id: document.getElementById("gcpProject").value.trim(),
+          region: document.getElementById("gcpRegion").value.trim() || "us-central1",
+          workload_identity_provider: document.getElementById("gcpWif").value.trim(),
+          service_account_email: document.getElementById("gcpSa").value.trim(),
+          artifact_registry_repo: document.getElementById("gcpRepo").value.trim() || "mlops-repo",
+          cloud_run_service: document.getElementById("gcpSvc").value.trim() || "mlops-service",
+        };
+      }
+      const res = await fetch("/api/v1/cloud/accounts/" + activeCloudTab, {
+        method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(payload),
+      });
+      const body = await res.json();
+      if (!res.ok) { err.textContent = body.detail || "Validation failed."; return; }
+      msg.textContent = activeCloudTab.toUpperCase() + " account linked & encrypted.";
+      showToast(activeCloudTab.toUpperCase() + " OIDC account linked", "ok");
+      await loadCloudAccounts();
+    });
+    document.getElementById("cloudUnlinkBtn").addEventListener("click", async () => {
+      await fetch("/api/v1/cloud/accounts/" + activeCloudTab, { method: "DELETE" });
+      document.getElementById("cloudMsg").textContent = activeCloudTab.toUpperCase() + " disconnected.";
+      await loadCloudAccounts();
+    });
+    document.getElementById("cloudSyncBtn").addEventListener("click", async () => {
+      const err = document.getElementById("cloudError");
+      const msg = document.getElementById("cloudMsg");
+      err.textContent = ""; msg.textContent = "";
+      const res = await fetch("/api/v1/cloud/accounts/" + activeCloudTab + "/sync-github", { method: "POST" });
+      const body = await res.json();
+      if (!res.ok) { err.textContent = body.detail || "GitHub sync failed."; return; }
+      msg.textContent = "Synced " + (body.secrets_synced || []).length + " secret(s) & " + (body.variables_synced || []).length + " variable(s) to " + body.repo + ".";
+      showToast("Synced " + activeCloudTab.toUpperCase() + " config to GitHub!", "ok");
+    });
 
     /* Navigation Buttons */
     document.getElementById("openDrawerFromHome").addEventListener("click", openDrawer);
@@ -2770,6 +2979,7 @@
           pr_title: document.getElementById("prTitle").value.trim(),
           gate_on_ci: document.getElementById("gateOnCi").checked,
           auto_debug: document.getElementById("autoDebugCi").checked,
+          sync_cloud_config: document.getElementById("syncCloudCfg").checked,
         }),
       });
       const body = await res.json();
@@ -2903,7 +3113,7 @@
 
     renderStepper();
     renderFlow("ingest", [], null, "");
-    loadConfigAndGraph().then(() => refreshJobs());
+    loadConfigAndGraph().then(() => { refreshJobs(); loadCloudAccounts(); });
   </script>
 </body>
 </html>
