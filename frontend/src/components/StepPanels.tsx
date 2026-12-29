@@ -586,6 +586,7 @@ export function StepRelease({
   onPushPr,
   onRefreshCi,
   onAutoDebug,
+  onDeployDebug,
   onMergeDeploy,
   onDownload,
 }: {
@@ -609,6 +610,7 @@ export function StepRelease({
   }) => void;
   onRefreshCi: () => void;
   onAutoDebug: () => void;
+  onDeployDebug: () => void;
   onMergeDeploy: () => void;
   onDownload: () => void;
 }) {
@@ -836,7 +838,7 @@ export function StepRelease({
               {dbgHist.slice(-3).map((entry, idx) => (
                 <div key={idx} className="ci-row" style={{ fontSize: 11 }}>
                   <span>
-                    {entry.source === 'github_ci' ? 'CI' : 'SBX'} #{entry.attempt} · {entry.error_type}
+                    {entry.source === 'github_ci' ? 'CI' : entry.source === 'github_deploy' ? 'DEP' : 'SBX'} #{entry.attempt} · {entry.error_type}
                   </span>
                   <span className={entry.resolved ? '' : 'muted'} style={entry.resolved ? { color: '#6ee7b7' } : undefined}>
                     {entry.resolved ? 'RESOLVED' : 'PATCHED'}
@@ -858,13 +860,19 @@ export function StepRelease({
                 : jobData.status === 'ci_passed'
                   ? 'All PR checks passed! Merge & trigger your cloud OIDC deployment.'
                   : jobData.status === 'deploy_failed'
-                    ? 'Post-merge deployment workflow failed — inspect Actions logs.'
+                    ? 'Post-merge deployment workflow failed — retry to auto-fix permissions, sync cloud config, patch code, and re-deploy.'
                     : 'Merge unlocks once every GitHub Actions check passes.'}
           </p>
           {jobData.status === 'ci_passed' && jobData.pr_number && (
             <button type="button" className="btn primary sm" disabled={mergeBusy} onClick={onMergeDeploy}>
               {mergeBusy ? <Loader2 size={13} className="spin" /> : <Cloud size={13} />}
               Merge PR &amp; Deploy
+            </button>
+          )}
+          {jobData.status === 'deploy_failed' && usedDbg < maxDbg && (
+            <button type="button" className="btn primary sm" disabled={debugBusy} onClick={onDeployDebug}>
+              {debugBusy ? <Loader2 size={13} className="spin" /> : <Wrench size={13} />}
+              Retry &amp; Auto-Fix Deploy ({usedDbg}/{maxDbg})
             </button>
           )}
           <span className={`badge ${jobData.status}`} style={{ alignSelf: 'flex-start' }}>

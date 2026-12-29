@@ -2496,3 +2496,110 @@ def test_refresh_ci_status_does_not_revert_deploying_to_ci_passed(tmp_path: Path
             mock_ci.assert_not_called()
     finally:
         app.dependency_overrides.clear()
+
+
+def test_deploy_debug_fixes_ghcr_opens_pr_for_code_and_explains_oidc(tmp_path: Path) -> None:
+    from app.main import get_job_store
+    from app.schemas import DiffReport
+    from src.packaging.job_store import JobStore
+
+    ws_dir = tmp_path / "workspaces"
+    repo_dir = ws_dir / "dd01" / "repo"
+    (repo_dir / "app").mkdir(parents=True)
+    (repo_dir / "src").mkdir(parents=True)
+    (repo_dir / "tests").mkdir(parents=True)
+    (repo_dir / "app" / "main.py").write_text("from fastapi import FastAPI\napp = FastAPI()\n@app.get('/health')\ndef h():\n    return {'status': 'ok'}\n", encoding="utf-8")
+    (repo_dir / "src" / "data.py").write_text("def load():\n    return []\n", encoding="utf-8")
+    (repo_dir / "src" / "train.py").write_text("def train():\n    return 1\n", encoding="utf-8")
+    (repo_dir / "src" / "predict.py").write_text("def pred():\n    return 1\n", encoding="utf-8")
+    (repo_dir / "src" / "mlflow_utils.py").write_text("def log():\n    pass\n", encoding="utf-8")
+    (repo_dir / "tests" / "test_smoke.py").write_text("def test_ok():\n    assert True\n", encoding="utf-8")
+    (repo_dir / "requirements.txt").write_text("fastapi==0.115.5\n", encoding="utf-8")
+    (repo_dir / "Dockerfile").write_text("FROM python:3.11-slim\nFROM python:3.11-slim\nUSER appuser\n", encoding="utf-8")
+    (repo_dir / ".github" / "workflows").mkdir(parents=True)
+    (repo_dir / ".github" / "workflows" / "ci-cd.yml").write_text(
+        "jobs:\n  deploy:\n    environment: production\n    permissions:\n      id-token: write\n    steps:\n      - uses: azure/login@v2\n",
+        encoding="utf-8",
+    )
+
+    test_settings = Settings(
+        workspaces_dir=ws_dir,
+        jobs_db_path=ws_dir / "jobs.db",
+        github_token="ghp_test_token_12345",
+        github_repo="acme/mlops-svc",
+        max_debug_retries=4,
+    )
+    store = JobStore(test_settings.jobs_db_path)
+    store.create_job("dd01", "nb.ipynb", status="deploy_failed", owner_id="local")
+    diff = DiffReport(job_id="dd01", notebook_name="nb.ipynb", debug_attempts=0, debug_history=[])
+    store.update_diff_report("dd01", diff)
+    store.update_ci_state(
+        job_id="dd01", status="deploy_failed", current_stage="deploy_failed",
+        ci_status="failed", target_repo="acme/mlops-svc",
+    )
+
+    # Save job_meta.json so load_job_state works for code-patch case
+    (ws_dir / "dd01" / "job_meta.json").write_text(
+        json.dumps({"job_id": "dd01", "status": "deploy_failed", "stage_logs": [], "generated_files": ["app/main.py"]}),
+        encoding="utf-8",
+    )
+    (ws_dir / "dd01" / "diff_report.json").write_text(diff.model_dump_json(indent=2), encoding="utf-8")
+
+    class _FakeDebugLLM:
+        is_configured = True
+        def generate_json(self, system_prompt: str, user_prompt: str) -> dict[str, str]:
+            return {
+                "app/main.py": "from fastapi import FastAPI\napp = FastAPI()\n@app.get('/health')\ndef h():\n    return {'status': 'ok', 'v': 2}\n",
+            }
+
+    app.dependency_overrides[get_settings] = lambda: test_settings
+    app.dependency_overrides[get_job_store] = lambda: store
+    app.dependency_overrides[get_llm_dependency] = lambda: _FakeDebugLLM()
+    try:
+        # 1) GHCR denied -> enable write + rerun failed jobs -> deploying
+        with (
+            patch("app.main.fetch_failed_ci_logs", return_value=("publish-ghcr", "error from registry: denied")),
+            patch("app.main.enable_actions_workflow_write", return_value=True) as mock_perm,
+            patch("app.main.rerun_failed_workflow_jobs", return_value=(999, "https://github.com/acme/mlops-svc/actions/runs/999")) as mock_rerun,
+            patch("app.main._poll_main_deploy_until_done"),
+            TestClient(app) as client,
+        ):
+            r1 = client.post("/api/v1/pipeline/jobs/dd01/deploy-debug")
+            assert r1.status_code == 200
+            assert r1.json()["status"] == "deploying"
+            assert r1.json()["error_type"] == "GHCRPermissions"
+            mock_perm.assert_called_once()
+            mock_rerun.assert_called_once()
+
+        # 2) AADSTS700213 -> no blind rerun, clear OIDC trust message
+        store.update_ci_state(job_id="dd01", status="deploy_failed", current_stage="deploy_failed", ci_status="failed")
+        with (
+            patch("app.main.fetch_failed_ci_logs", return_value=("build-and-push", "AADSTS700213: No matching federated identity record")),
+            patch("app.main.rerun_failed_workflow_jobs") as mock_rerun2,
+            TestClient(app) as client,
+        ):
+            r2 = client.post("/api/v1/pipeline/jobs/dd01/deploy-debug")
+            assert r2.status_code == 200
+            assert r2.json()["status"] == "deploy_failed"
+            assert r2.json()["error_type"] == "AzureOIDCTrust"
+            assert "AADSTS700213" in r2.json()["message"]
+            mock_rerun2.assert_not_called()
+
+        # 3) Code failure -> opens fix PR (never pushes directly to main) & chains auto-merge deploy
+        store.update_ci_state(job_id="dd01", status="deploy_failed", current_stage="deploy_failed", ci_status="failed")
+        with (
+            patch("app.main.fetch_failed_ci_logs", return_value=("test", "TypeError: bad arg in app/main.py")),
+            patch("app.main.open_fix_branch_pr", return_value=("fixsha1", 12, "https://github.com/acme/mlops-svc/pull/12")) as mock_pr,
+            patch("app.main._poll_ci_until_done") as mock_poll,
+            TestClient(app) as client,
+        ):
+            r3 = client.post("/api/v1/pipeline/jobs/dd01/deploy-debug")
+            assert r3.status_code == 200
+            assert r3.json()["status"] == "awaiting_ci"
+            assert r3.json()["patched_files"] == ["app/main.py"]
+            assert mock_pr.call_args.kwargs["branch_name"].startswith("mlops/deploy-fix-dd01-")
+            assert mock_poll.called
+            # auto_merge_deploy arg is positional index 10
+            assert mock_poll.call_args.args[10] is True
+    finally:
+        app.dependency_overrides.clear()

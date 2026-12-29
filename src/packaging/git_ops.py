@@ -382,6 +382,7 @@ def fetch_failed_ci_logs(
     github_repo: str,
     branch_name: str,
     head_sha: str | None = None,
+    event: str | None = None,
 ) -> tuple[str, str]:
     """Download the scrubbed tail of the latest failed GitHub Actions job log for a branch."""
     validate_repo_and_branch(github_repo, branch_name)
@@ -389,10 +390,10 @@ def fetch_failed_ci_logs(
     fail_conclusions = {"failure", "cancelled", "timed_out", "action_required", "startup_failure"}
 
     with httpx.Client(timeout=25.0, headers=_headers(github_token), follow_redirects=True) as client:
-        runs_resp = client.get(
-            f"{api_base}/actions/runs",
-            params={"branch": branch_name, "per_page": 10},
-        )
+        params: dict[str, Any] = {"branch": branch_name, "per_page": 10}
+        if event:
+            params["event"] = event
+        runs_resp = client.get(f"{api_base}/actions/runs", params=params)
         runs_resp.raise_for_status()
         runs = runs_resp.json().get("workflow_runs") or []
         if head_sha:
@@ -400,6 +401,14 @@ def fetch_failed_ci_logs(
             if sha_runs:
                 runs = sha_runs
         failed_run = next((r for r in runs if r.get("conclusion") in fail_conclusions), None)
+        if failed_run is None and event and not head_sha:
+            fallback_resp = client.get(
+                f"{api_base}/actions/runs",
+                params={"branch": branch_name, "per_page": 10},
+            )
+            fallback_resp.raise_for_status()
+            fb_runs = fallback_resp.json().get("workflow_runs") or []
+            failed_run = next((r for r in fb_runs if r.get("conclusion") in fail_conclusions), None)
         if failed_run is None:
             return ("unknown", "")
 
@@ -419,6 +428,126 @@ def fetch_failed_ci_logs(
         lines = log_resp.text.splitlines()
         tail = "\n".join(lines[-180:])
         return (job_name, tail[-6000:] if len(tail) > 6000 else tail)
+
+
+def enable_actions_workflow_write(
+    github_token: SecretStr | str,
+    github_repo: str,
+) -> bool:
+    """Best-effort enable Actions default write permissions so GHCR publishing succeeds."""
+    validate_repo_and_branch(github_repo, "main")
+    api_base = f"https://api.github.com/repos/{github_repo}"
+    with httpx.Client(timeout=20.0, headers=_headers(github_token)) as client:
+        resp = client.put(
+            f"{api_base}/actions/permissions/workflow",
+            json={"default_workflow_permissions": "write", "can_approve_pull_request_reviews": False},
+        )
+        return resp.status_code in {200, 204}
+
+
+def rerun_failed_workflow_jobs(
+    github_token: SecretStr | str,
+    github_repo: str,
+    branch_name: str = "main",
+    event: str | None = "push",
+) -> tuple[int | None, str | None]:
+    """Re-run failed jobs (or full run) for the latest failed Actions run on branch_name."""
+    validate_repo_and_branch(github_repo, branch_name)
+    api_base = f"https://api.github.com/repos/{github_repo}"
+    fail_conclusions = {"failure", "cancelled", "timed_out", "action_required", "startup_failure"}
+
+    with httpx.Client(timeout=20.0, headers=_headers(github_token)) as client:
+        params: dict[str, Any] = {"branch": branch_name, "per_page": 10}
+        if event:
+            params["event"] = event
+        runs_resp = client.get(f"{api_base}/actions/runs", params=params)
+        runs_resp.raise_for_status()
+        runs = runs_resp.json().get("workflow_runs") or []
+        failed_run = next((r for r in runs if r.get("conclusion") in fail_conclusions), None)
+        if failed_run is None and event:
+            fb_resp = client.get(
+                f"{api_base}/actions/runs",
+                params={"branch": branch_name, "per_page": 10},
+            )
+            fb_resp.raise_for_status()
+            fb_runs = fb_resp.json().get("workflow_runs") or []
+            failed_run = next((r for r in fb_runs if r.get("conclusion") in fail_conclusions), None)
+        if failed_run is None:
+            return (None, None)
+
+        run_id = int(failed_run["id"])
+        run_url = str(failed_run.get("html_url") or "") or None
+        rerun_resp = client.post(f"{api_base}/actions/runs/{run_id}/rerun-failed-jobs")
+        if rerun_resp.status_code in {404, 409, 422}:
+            rerun_resp = client.post(f"{api_base}/actions/runs/{run_id}/rerun")
+        rerun_resp.raise_for_status()
+        return (run_id, run_url)
+
+
+def open_fix_branch_pr(
+    github_token: SecretStr | str,
+    github_repo: str,
+    base_branch: str,
+    branch_name: str,
+    files: dict[str, str],
+    commit_message: str,
+    pr_title: str,
+) -> tuple[str, int, str]:
+    """Create/reuse a fix branch off base_branch, commit patched files, and open/reuse a PR."""
+    validate_repo_and_branch(github_repo, branch_name)
+    if branch_name in {"main", "master"}:
+        raise ValueError("Refusing to open a fix PR from main/master.")
+    if not files:
+        raise ValueError("No patched files provided to commit.")
+
+    api_base = f"https://api.github.com/repos/{github_repo}"
+    with httpx.Client(timeout=25.0, headers=_headers(github_token)) as client:
+        base_resp = client.get(f"{api_base}/git/ref/heads/{quote(base_branch, safe='/')}")
+        base_resp.raise_for_status()
+        base_sha = str(base_resp.json()["object"]["sha"])
+
+        branch_resp = client.get(f"{api_base}/git/ref/heads/{quote(branch_name, safe='/')}")
+        if branch_resp.status_code == 404:
+            create_ref = client.post(
+                f"{api_base}/git/refs",
+                json={"ref": f"refs/heads/{branch_name}", "sha": base_sha},
+            )
+            create_ref.raise_for_status()
+        elif branch_resp.status_code != 200:
+            branch_resp.raise_for_status()
+
+    head_sha = commit_files_to_branch(
+        github_token=github_token,
+        github_repo=github_repo,
+        branch_name=branch_name,
+        files=files,
+        commit_message=commit_message,
+    )
+
+    with httpx.Client(timeout=25.0, headers=_headers(github_token)) as client:
+        owner = github_repo.split("/", 1)[0]
+        pr_resp = client.post(
+            f"{api_base}/pulls",
+            json={
+                "title": pr_title,
+                "head": branch_name,
+                "base": base_branch,
+                "body": "Automated post-merge deployment fix verified by Judge checks. Auto-merges and re-deploys once CI passes.",
+            },
+        )
+        if pr_resp.status_code == 422:
+            list_resp = client.get(
+                f"{api_base}/pulls",
+                params={"head": f"{owner}:{branch_name}", "state": "open"},
+            )
+            list_resp.raise_for_status()
+            existing = list_resp.json() or []
+            if existing:
+                return (head_sha, int(existing[0]["number"]), str(existing[0]["html_url"]))
+            pr_resp.raise_for_status()
+        pr_resp.raise_for_status()
+        pr_data = pr_resp.json()
+        return (head_sha, int(pr_data["number"]), str(pr_data["html_url"]))
 
 
 def commit_files_to_branch(

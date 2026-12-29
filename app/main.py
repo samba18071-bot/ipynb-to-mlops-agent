@@ -81,10 +81,13 @@ from src.observability import MetricsRegistry, log_json_event, request_observabi
 from src.packaging.git_ops import (
     commit_files_to_branch,
     create_github_repository,
+    enable_actions_workflow_write,
     fetch_failed_ci_logs,
     get_branch_ci_status,
     merge_pull_request,
+    open_fix_branch_pr,
     publish_workspace_to_github,
+    rerun_failed_workflow_jobs,
     sync_cloud_config_to_github,
     verify_github_connection,
 )
@@ -585,6 +588,48 @@ def _run_pipeline_job(
         raise
 
 
+def _load_project_text_files(project_dir: Path) -> dict[str, str]:
+    files: dict[str, str] = {}
+    skip_parts = {"__pycache__", ".pytest_cache", "mlruns"}
+    for fp in sorted(project_dir.rglob("*")):
+        if not fp.is_file():
+            continue
+        rel = fp.relative_to(project_dir)
+        if any(part in skip_parts for part in rel.parts) or fp.suffix.lower() in {
+            ".pyc", ".pkl", ".joblib", ".pt", ".pth", ".h5", ".onnx",
+        }:
+            continue
+        try:
+            files[rel.as_posix()] = fp.read_text(encoding="utf-8")
+        except UnicodeDecodeError:
+            continue
+    return files
+
+
+def _sync_linked_clouds_to_repo(
+    principal: TenantPrincipal,
+    settings: Settings,
+    store: JobStore,
+    token: SecretStr,
+    target_repo: str,
+    job_id: str,
+) -> list[str]:
+    synced: list[str] = []
+    for p in CLOUD_PROVIDERS:
+        cfg = _vault.get_cloud(
+            principal.tenant_id, p, store=store, enc_key=settings.secrets_encryption_key
+        )
+        if not cfg:
+            continue
+        try:
+            sec_map, var_map = build_github_actions_payload(p, cfg)
+            sync_cloud_config_to_github(token, target_repo, sec_map, var_map)
+            synced.append(p)
+        except Exception as exc:
+            log_json_event("cloud_sync_warning", job_id=job_id, provider=p, error=type(exc).__name__)
+    return synced
+
+
 def _run_ci_auto_debug(
     job_id: str,
     token: SecretStr,
@@ -611,18 +656,7 @@ def _run_ci_auto_debug(
     _ensure_workspace_restored(settings.workspaces_dir, job_id, obj_store, store)
     state = load_job_state(settings.workspaces_dir, job_id)
     project_dir: Path = state["project_dir"]
-    files: dict[str, str] = {}
-    skip_parts = {"__pycache__", ".pytest_cache", "mlruns"}
-    for fp in sorted(project_dir.rglob("*")):
-        if not fp.is_file():
-            continue
-        rel = fp.relative_to(project_dir)
-        if any(part in skip_parts for part in rel.parts) or fp.suffix.lower() in {".pyc", ".pkl", ".joblib", ".pt", ".pth", ".h5", ".onnx"}:
-            continue
-        try:
-            files[rel.as_posix()] = fp.read_text(encoding="utf-8")
-        except UnicodeDecodeError:
-            continue
+    files = _load_project_text_files(project_dir)
 
     job_name, fail_log = fetch_failed_ci_logs(token, repo, branch_name, head_sha=head_sha)
     is_llmops = rec.get("pipeline_mode") == "llmops"
@@ -2182,17 +2216,7 @@ def deploy_job_to_github(
     pr_title = payload.pr_title or f"chore(mlops): scaffold service for job {job_id}"
 
     if payload.sync_cloud_config:
-        for p in CLOUD_PROVIDERS:
-            cfg = _vault.get_cloud(
-                principal.tenant_id, p, store=store, enc_key=settings.secrets_encryption_key
-            )
-            if not cfg:
-                continue
-            try:
-                sec_map, var_map = build_github_actions_payload(p, cfg)
-                sync_cloud_config_to_github(token, target_repo, sec_map, var_map)
-            except Exception as exc:
-                log_json_event("cloud_sync_warning", job_id=job_id, provider=p, error=type(exc).__name__)
+        _sync_linked_clouds_to_repo(principal, settings, store, token, target_repo, job_id)
 
     try:
         result = publish_workspace_to_github(
@@ -2492,6 +2516,320 @@ def trigger_ci_auto_debug(
             rec.get("pr_number"),
         )
     return dbg
+
+
+def _record_deploy_debug_history(
+    store: JobStore,
+    obj_store: ObjectStore | None,
+    job_id: str,
+    diff: DiffReport,
+    attempt_num: int,
+    job_name: str,
+    error_type: str,
+    summary: str,
+    patched_files: list[str],
+    status: str,
+    ci_status: str,
+    current_stage: str,
+    log_line: str,
+    *,
+    pr_url: str | None = None,
+    pr_number: int | None = None,
+    branch_name: str | None = None,
+    head_sha: str | None = None,
+    ci_run_url: str | None = None,
+    ci_gate_active: bool | None = None,
+    project_dir: Path | None = None,
+) -> None:
+    entry: dict[str, object] = {
+        "attempt": attempt_num,
+        "source": "github_deploy",
+        "job_name": job_name,
+        "error_type": error_type,
+        "summary": summary,
+        "failing_files": [],
+        "patched_files": patched_files,
+        "validation_ok": True,
+        "judge_ok": True,
+        "resolved": False,
+    }
+    updated_diff = diff.model_copy(
+        update={
+            "debug_attempts": attempt_num,
+            "debug_history": [*diff.debug_history, entry],
+        }
+    )
+    store.update_diff_report(job_id, updated_diff)
+    if project_dir is not None and project_dir.exists():
+        (project_dir.parent / "diff_report.json").write_text(updated_diff.model_dump_json(indent=2), encoding="utf-8")
+    store.update_ci_state(
+        job_id=job_id,
+        status=status,
+        current_stage=current_stage,
+        ci_status=ci_status,
+        pr_url=pr_url,
+        pr_number=pr_number,
+        branch_name=branch_name,
+        head_sha=head_sha,
+        ci_run_url=ci_run_url,
+        ci_gate_active=ci_gate_active,
+        append_log=log_line,
+    )
+    _schedule_snapshot_sqlite(store, obj_store)
+
+
+@app.post("/api/v1/pipeline/jobs/{job_id}/deploy-debug", response_model=CIDebugResponse)
+def trigger_deploy_auto_debug(
+    job_id: str,
+    principal: TenantPrincipal = Depends(get_current_principal),
+    settings: Settings = Depends(get_settings),
+    fallback_llm: LLMClient = Depends(get_llm_dependency),
+    store: JobStore = Depends(get_job_store),
+    obj_store: ObjectStore = Depends(get_object_store),
+) -> CIDebugResponse:
+    """Diagnose a failed post-merge deploy workflow, auto-fix perms/config/code, and retry."""
+    _require_scope(principal, "jobs:run")
+    _enforce_quota(store, principal, "ci_debug_per_month", settings.default_plan)
+    try:
+        validate_job_id(job_id)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    rec = store.get_job(job_id)
+    if rec is None:
+        raise HTTPException(status_code=404, detail=f"Job {job_id} not found")
+    _assert_job_access(rec, principal)
+    diff: DiffReport | None = rec.get("diff_report")
+    if diff is None:
+        raise HTTPException(status_code=400, detail=f"Job {job_id} has no diff_report to debug.")
+    if diff.debug_attempts >= settings.max_debug_retries:
+        raise HTTPException(
+            status_code=409,
+            detail=f"Auto-debug retry budget exhausted ({diff.debug_attempts}/{settings.max_debug_retries}).",
+        )
+
+    token, repo, base_branch, _, _ = _resolve_github_config(principal, settings, store=store)
+    target_repo = rec.get("target_repo") or repo
+    if not _has_secret(token) or not target_repo:
+        raise HTTPException(status_code=400, detail="Connect GitHub first to retry and auto-fix deployment.")
+    assert token is not None
+
+    attempt_num = diff.debug_attempts + 1
+    try:
+        job_name, fail_log = fetch_failed_ci_logs(token, target_repo, base_branch, event="push")
+    except httpx.HTTPStatusError as exc:
+        raise HTTPException(
+            status_code=502,
+            detail=f"GitHub API returned HTTP {exc.response.status_code} while reading deploy logs.",
+        ) from exc
+    except httpx.HTTPError as exc:
+        raise HTTPException(
+            status_code=502,
+            detail=f"GitHub API failed while reading deploy logs: {type(exc).__name__}",
+        ) from exc
+
+    low = fail_log.lower()
+
+    # 1) Unfixable Entra ID OIDC subject trust mismatch — explain clearly without wasting reruns.
+    if "aadsts700213" in low or "no matching federated identity record" in low:
+        msg = (
+            f"Azure OIDC trust missing for {target_repo} (AADSTS700213). "
+            "Add Entra ID federated credentials for this repository on your Azure app registration, then retry."
+        )
+        _record_deploy_debug_history(
+            store, obj_store, job_id, diff, attempt_num, job_name,
+            "AzureOIDCTrust", msg, [],
+            status="deploy_failed", ci_status="failed", current_stage="deploy_failed",
+            log_line=f"deploy_debug: attempt {attempt_num}/{settings.max_debug_retries} — {msg}",
+        )
+        return CIDebugResponse(
+            job_id=job_id,
+            status="deploy_failed",
+            debug_attempt=attempt_num,
+            max_debug_retries=settings.max_debug_retries,
+            error_type="AzureOIDCTrust",
+            message=msg,
+        )
+
+    # 2) GHCR permission denied — enable Actions write permission & re-run failed jobs.
+    if (
+        "error from registry: denied" in low
+        or "installation not allowed to write" in low
+        or ("publish-ghcr" in job_name.lower() and "denied" in low)
+    ):
+        try:
+            enable_actions_workflow_write(token, target_repo)
+            run_id, run_url = rerun_failed_workflow_jobs(token, target_repo, branch_name=base_branch, event="push")
+        except httpx.HTTPStatusError as exc:
+            raise HTTPException(status_code=502, detail=f"GitHub rerun returned HTTP {exc.response.status_code}.") from exc
+        except httpx.HTTPError as exc:
+            raise HTTPException(status_code=502, detail=f"GitHub rerun failed: {type(exc).__name__}") from exc
+        msg = (
+            f"Enabled Actions write permissions on {target_repo} and re-ran failed workflow jobs"
+            + (f" (run #{run_id})." if run_id else ".")
+        )
+        _record_deploy_debug_history(
+            store, obj_store, job_id, diff, attempt_num, job_name,
+            "GHCRPermissions", msg, [],
+            status="deploying", ci_status="deploying", current_stage="deploy",
+            ci_run_url=run_url,
+            log_line=f"deploy_debug: attempt {attempt_num}/{settings.max_debug_retries} — {msg}",
+        )
+        _get_executor(settings.max_worker_threads).submit(
+            _poll_main_deploy_until_done, job_id, token, target_repo, base_branch, None, store, obj_store,
+        )
+        return CIDebugResponse(
+            job_id=job_id, status="deploying", debug_attempt=attempt_num,
+            max_debug_retries=settings.max_debug_retries, error_type="GHCRPermissions", message=msg,
+        )
+
+    # 3) Missing cloud secret/var or transient infra/network error — sync clouds & re-run failed jobs.
+    infra_markers = (
+        "repository variable is required",
+        "not all values are present",
+        "502 bad gateway",
+        "503 service unavailable",
+        "504 gateway timeout",
+        "connection reset",
+        "temporary failure",
+        "timed out",
+        "rate limit",
+        "too many requests",
+        "unexpected eof",
+    )
+    if any(m in low for m in infra_markers):
+        synced = _sync_linked_clouds_to_repo(principal, settings, store, token, target_repo, job_id)
+        try:
+            run_id, run_url = rerun_failed_workflow_jobs(token, target_repo, branch_name=base_branch, event="push")
+        except httpx.HTTPStatusError as exc:
+            raise HTTPException(status_code=502, detail=f"GitHub rerun returned HTTP {exc.response.status_code}.") from exc
+        except httpx.HTTPError as exc:
+            raise HTTPException(status_code=502, detail=f"GitHub rerun failed: {type(exc).__name__}") from exc
+        sync_note = f"Synced {', '.join(synced)} config and " if synced else ""
+        msg = f"{sync_note}re-ran failed deploy jobs on {target_repo}" + (f" (run #{run_id})." if run_id else ".")
+        _record_deploy_debug_history(
+            store, obj_store, job_id, diff, attempt_num, job_name,
+            "CloudConfigOrTransient", msg, [],
+            status="deploying", ci_status="deploying", current_stage="deploy",
+            ci_run_url=run_url,
+            log_line=f"deploy_debug: attempt {attempt_num}/{settings.max_debug_retries} — {msg}",
+        )
+        _get_executor(settings.max_worker_threads).submit(
+            _poll_main_deploy_until_done, job_id, token, target_repo, base_branch, None, store, obj_store,
+        )
+        return CIDebugResponse(
+            job_id=job_id, status="deploying", debug_attempt=attempt_num,
+            max_debug_retries=settings.max_debug_retries, error_type="CloudConfigOrTransient", message=msg,
+        )
+
+    # 4) Try LLM code/test auto-debug via a safe fix branch + PR (never push directly to main).
+    llm_client = _resolve_llm_client(principal, settings, fallback_llm, store=store)
+    llm_ready = not (isinstance(llm_client, OpenAICompatibleLLMClient) and not llm_client.is_configured)
+    if llm_ready and fail_log.strip():
+        try:
+            _ensure_workspace_restored(settings.workspaces_dir, job_id, obj_store, store)
+            state = load_job_state(settings.workspaces_dir, job_id)
+            project_dir: Path = state["project_dir"]
+            files = _load_project_text_files(project_dir)
+            is_llmops = rec.get("pipeline_mode") == "llmops"
+            req_files: tuple[str, ...] | None = None
+            if is_llmops:
+                from src.agent.llmops_graph import LLMOPS_REQUIRED_PY
+                req_files = LLMOPS_REQUIRED_PY
+            result = debug_project_files(
+                failure_output=fail_log,
+                files=files,
+                llm_client=llm_client,
+                required_files=req_files,
+            )
+            if is_llmops:
+                from src.agent.debugger import infer_fallback_ir
+                v = judge_generated_llmops_project(infer_fallback_ir(result.updated_files), result.updated_files)
+                result.judge_approved = v.approved
+                result.judge_score = v.score
+                result.judge_feedback = v.feedback
+                result.judge_checks = v.checks
+            if result.patched_paths and not result.validation_errors:
+                patch_map = {p: result.updated_files[p] for p in result.patched_paths}
+                fix_branch = f"mlops/deploy-fix-{job_id}-a{attempt_num}"
+                head_sha, pr_number, pr_url = open_fix_branch_pr(
+                    github_token=token,
+                    github_repo=target_repo,
+                    base_branch=base_branch,
+                    branch_name=fix_branch,
+                    files=patch_map,
+                    commit_message=f"fix(deploy): auto-debug {result.diagnosis.error_type} (attempt {attempt_num})",
+                    pr_title=f"fix(deploy): auto-fix {result.diagnosis.error_type} for job {job_id}",
+                )
+                for rel_path, content in patch_map.items():
+                    target = project_dir / rel_path
+                    target.parent.mkdir(parents=True, exist_ok=True)
+                    target.write_text(content, encoding="utf-8")
+                updated_diff = diff.model_copy(
+                    update={
+                        "validation_passed": True,
+                        "judge_approved": result.judge_approved,
+                        "judge_score": result.judge_score,
+                        "judge_feedback": result.judge_feedback,
+                        "judge_checks": result.judge_checks,
+                        "warnings": list(diff.warnings) + result.rejected_warnings,
+                    }
+                )
+                msg = (
+                    f"Opened fix PR #{pr_number} ({', '.join(result.patched_paths)}) on {target_repo}; "
+                    "auto-merging and re-deploying once CI passes."
+                )
+                _record_deploy_debug_history(
+                    store, obj_store, job_id, updated_diff, attempt_num, job_name,
+                    result.diagnosis.error_type, result.diagnosis.summary, result.patched_paths,
+                    status="awaiting_ci", ci_status="pending", current_stage="ci_cd",
+                    pr_url=pr_url, pr_number=pr_number, branch_name=fix_branch,
+                    head_sha=head_sha, ci_gate_active=True, project_dir=project_dir,
+                    log_line=f"deploy_debug: attempt {attempt_num}/{settings.max_debug_retries} — {msg}",
+                )
+                _get_executor(settings.max_worker_threads).submit(
+                    _poll_ci_until_done,
+                    job_id, token, target_repo, fix_branch, head_sha,
+                    store, obj_store, llm_client, settings,
+                    False, True, base_branch, pr_number,
+                )
+                return CIDebugResponse(
+                    job_id=job_id, status="awaiting_ci", debug_attempt=attempt_num,
+                    max_debug_retries=settings.max_debug_retries, error_type=result.diagnosis.error_type,
+                    patched_files=result.patched_paths, head_sha=head_sha, message=msg,
+                )
+        except Exception as exc:
+            log_json_event("deploy_debug_llm_fallback", job_id=job_id, error=type(exc).__name__)
+
+    # 5) Fallback: re-run failed deploy workflow jobs directly on base_branch.
+    try:
+        run_id, run_url = rerun_failed_workflow_jobs(token, target_repo, branch_name=base_branch, event="push")
+    except httpx.HTTPStatusError as exc:
+        raise HTTPException(status_code=502, detail=f"GitHub rerun returned HTTP {exc.response.status_code}.") from exc
+    except httpx.HTTPError as exc:
+        raise HTTPException(status_code=502, detail=f"GitHub rerun failed: {type(exc).__name__}") from exc
+    msg = (
+        f"Re-ran failed deploy workflow jobs on {target_repo}" + (f" (run #{run_id})." if run_id else ".")
+        if run_id
+        else f"No failed workflow run found to retry on {target_repo}/{base_branch}."
+    )
+    new_status = "deploying" if run_id else "deploy_failed"
+    _record_deploy_debug_history(
+        store, obj_store, job_id, diff, attempt_num, job_name,
+        "DeployRerun", msg, [],
+        status=new_status, ci_status="deploying" if run_id else "failed",
+        current_stage="deploy" if run_id else "deploy_failed",
+        ci_run_url=run_url,
+        log_line=f"deploy_debug: attempt {attempt_num}/{settings.max_debug_retries} — {msg}",
+    )
+    if run_id:
+        _get_executor(settings.max_worker_threads).submit(
+            _poll_main_deploy_until_done, job_id, token, target_repo, base_branch, None, store, obj_store,
+        )
+    return CIDebugResponse(
+        job_id=job_id, status=new_status, debug_attempt=attempt_num,
+        max_debug_retries=settings.max_debug_retries, error_type="DeployRerun", message=msg,
+    )
 
 
 @app.post("/api/v1/pipeline/jobs/{job_id}/complete", response_model=DeployResponse)

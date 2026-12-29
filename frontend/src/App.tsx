@@ -532,6 +532,26 @@ export default function App() {
     }
   };
 
+  const retryAndDebugDeploy = async () => {
+    if (!activeJobId) return;
+    setDebugBusy(true);
+    try {
+      const res = await postJson<{ status?: string; message: string }>(
+        `/api/v1/pipeline/jobs/${encodeURIComponent(activeJobId)}/deploy-debug`,
+        {},
+      );
+      notify(res.message || 'Deploy retry started.', res.status === 'deploy_failed' ? 'err' : 'ok');
+      await syncJobState(activeJobId, false);
+      if (res.status !== 'deploy_failed') {
+        watchCiStatus(activeJobId);
+      }
+    } catch (e) {
+      notify(e instanceof Error ? e.message : 'Deploy auto-fix failed', 'err');
+    } finally {
+      setDebugBusy(false);
+    }
+  };
+
   const mergeAndDeploy = async () => {
     if (!activeJobId) return;
     setMergeBusy(true);
@@ -770,6 +790,7 @@ export default function App() {
                 onPushPr={(opts) => void pushPr(opts)}
                 onRefreshCi={() => void refreshCi()}
                 onAutoDebug={() => void autoDebugCi()}
+                onDeployDebug={() => void retryAndDebugDeploy()}
                 onMergeDeploy={() => void mergeAndDeploy()}
                 onDownload={downloadZip}
               />
