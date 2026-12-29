@@ -2140,3 +2140,71 @@ def test_github_oauth_sso_and_retention_purge(tmp_path: Path) -> None:
             assert "gh_oauth_state" in r.cookies
     finally:
         app.dependency_overrides.clear()
+
+
+def test_publish_reuses_existing_branch_updates_sha_and_skips_unchanged(tmp_path: Path) -> None:
+    import hashlib
+    from src.packaging.git_ops import publish_workspace_to_github
+
+    proj = tmp_path / "repo"
+    proj.mkdir()
+    unchanged_bytes = b"unchanged-content\n"
+    changed_bytes = b"new-content\n"
+    (proj / "same.txt").write_bytes(unchanged_bytes)
+    (proj / "changed.txt").write_bytes(changed_bytes)
+    same_blob_sha = hashlib.sha1(
+        f"blob {len(unchanged_bytes)}\0".encode("ascii") + unchanged_bytes,
+        usedforsecurity=False,
+    ).hexdigest()
+
+    put_calls: list[dict] = []
+    fake_http = MagicMock()
+    fake_http.__enter__.return_value = fake_http
+
+    def fake_get(url: str, params=None):
+        if url.endswith("/git/ref/heads/main"):
+            return MagicMock(status_code=200, json=lambda: {"object": {"sha": "base000"}}, raise_for_status=lambda: None)
+        if url.endswith("/git/ref/heads/mlops/job-retry"):
+            return MagicMock(status_code=200, json=lambda: {"object": {"sha": "base000"}}, raise_for_status=lambda: None)
+        if url.endswith("/contents/same.txt"):
+            return MagicMock(status_code=200, json=lambda: {"sha": same_blob_sha}, raise_for_status=lambda: None)
+        if url.endswith("/contents/changed.txt"):
+            return MagicMock(status_code=200, json=lambda: {"sha": "oldfilesha999"}, raise_for_status=lambda: None)
+        if url.endswith("/pulls"):
+            return MagicMock(
+                status_code=200,
+                json=lambda: [{"html_url": "https://github.com/acme/repo/pull/42", "number": 42, "head": {"sha": "newsha"}}],
+                raise_for_status=lambda: None,
+            )
+        return MagicMock(status_code=404, json=lambda: {}, raise_for_status=lambda: None)
+
+    def fake_post(url: str, json=None):
+        if url.endswith("/git/refs"):
+            return MagicMock(status_code=422, json=lambda: {"message": "Reference already exists"})
+        if url.endswith("/pulls"):
+            return MagicMock(status_code=422, json=lambda: {"message": "A pull request already exists"})
+        raise AssertionError(f"Unexpected POST {url}")
+
+    def fake_put(url: str, json=None):
+        put_calls.append({"url": url, "json": json})
+        return MagicMock(status_code=200, json=lambda: {"commit": {"sha": "newsha"}}, raise_for_status=lambda: None)
+
+    fake_http.get.side_effect = fake_get
+    fake_http.post.side_effect = fake_post
+    fake_http.put.side_effect = fake_put
+
+    with patch("src.packaging.git_ops.httpx.Client", return_value=fake_http):
+        res = publish_workspace_to_github(
+            project_dir=proj,
+            github_token="ghp_testtoken1234567890",
+            github_repo="acme/repo",
+            base_branch="main",
+            branch_name="mlops/job-retry",
+            pr_title="chore: retry",
+        )
+
+    assert res.pr_number == 42
+    assert res.pr_url == "https://github.com/acme/repo/pull/42"
+    assert len(put_calls) == 1
+    assert put_calls[0]["url"].endswith("/contents/changed.txt")
+    assert put_calls[0]["json"]["sha"] == "oldfilesha999"
