@@ -38,10 +38,38 @@ jobs:
 
       - name: Run offline LLMOps evaluation gate
         run: python evals/eval_suite.py
+
+  docker-sandbox:
+    needs: test-and-eval
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Build hardened container image
+        run: docker build -t llmops-sandbox:verify .
+
+      - name: Run smoke tests inside isolated sandbox container
+        run: |
+          docker run --rm \
+            --network=none \
+            --read-only \
+            --tmpfs /tmp:rw,noexec,nosuid,size=128m \
+            --memory=512m \
+            --cpus=1 \
+            --pids-limit=128 \
+            --cap-drop=ALL \
+            --security-opt no-new-privileges \
+            --user 10001:10001 \
+            -e PYTHONDONTWRITEBYTECODE=1 \
+            -e HOME=/tmp \
+            --entrypoint pytest \
+            llmops-sandbox:verify \
+            -q -o cache_dir=/tmp/pytest_cache tests/test_smoke.py
 {% if "ghcr" in targets %}
 {% raw %}
   publish-ghcr:
-    needs: test-and-eval
+    needs: docker-sandbox
     if: github.ref == 'refs/heads/main' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch')
     runs-on: ubuntu-latest
     permissions:
@@ -68,7 +96,7 @@ jobs:
 {% if "azure" in targets %}
 {% raw %}
   build-and-push:
-    needs: test-and-eval
+    needs: docker-sandbox
     if: github.ref == 'refs/heads/main' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch')
     runs-on: ubuntu-latest
     permissions:
@@ -135,7 +163,7 @@ jobs:
 {% if "aws" in targets %}
 {% raw %}
   deploy-aws:
-    needs: test-and-eval
+    needs: docker-sandbox
     if: github.ref == 'refs/heads/main' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch')
     runs-on: ubuntu-latest
     environment: production
@@ -167,7 +195,7 @@ jobs:
 {% if "gcp" in targets %}
 {% raw %}
   deploy-gcp:
-    needs: test-and-eval
+    needs: docker-sandbox
     if: github.ref == 'refs/heads/main' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch')
     runs-on: ubuntu-latest
     environment: production

@@ -220,7 +220,7 @@ export function StepUpload({
               checked={enableSandbox}
               onChange={(e) => setEnableSandbox(e.target.checked)}
             />
-            Run Docker sandbox smoke tests + self-healing debugger loop
+            Run local Docker sandbox (also runs automatically in GitHub Actions PR CI)
           </label>
 
           <div style={{ display: 'flex', gap: 8, marginTop: 10 }}>
@@ -419,14 +419,47 @@ export function StepJudgeCode({
               </div>
               <JudgeGauge score={dr.judge_score} />
             </div>
-            <div className={`kpi-card ${dr.sandbox_executed ? (dr.sandbox_passed ? 'pass' : 'fail') : ''}`}>
+            <div
+              className={`kpi-card ${
+                dr.sandbox_executed
+                  ? dr.sandbox_passed
+                    ? 'pass'
+                    : 'fail'
+                  : jobData.ci_status === 'passed' || jobData.status === 'deployed'
+                    ? 'pass'
+                    : jobData.ci_status === 'failed'
+                      ? 'fail'
+                      : jobData.ci_status === 'pending' || jobData.ci_status === 'deploying'
+                        ? 'warn'
+                        : ''
+              }`}
+            >
               <div>
                 <div className="kpi-k">Docker Sandbox</div>
                 <div className="kpi-v">
-                  {dr.sandbox_executed ? (dr.sandbox_passed ? 'PASS' : 'FAIL') : 'SKIPPED'}
+                  {dr.sandbox_executed
+                    ? dr.sandbox_passed
+                      ? 'PASS'
+                      : 'FAIL'
+                    : jobData.ci_status === 'passed' || jobData.status === 'deployed'
+                      ? 'CI PASS'
+                      : jobData.ci_status === 'failed'
+                        ? 'CI FAIL'
+                        : jobData.ci_status === 'pending' || jobData.ci_status === 'deploying'
+                          ? 'CI RUN'
+                          : 'CI READY'}
                 </div>
               </div>
-              <Box size={19} color={dr.sandbox_executed && dr.sandbox_passed ? '#10b981' : '#64748b'} />
+              <Box
+                size={19}
+                color={
+                  (dr.sandbox_executed && dr.sandbox_passed) ||
+                  jobData.ci_status === 'passed' ||
+                  jobData.status === 'deployed'
+                    ? '#10b981'
+                    : '#64748b'
+                }
+              />
             </div>
             <div
               className={`kpi-card ${
