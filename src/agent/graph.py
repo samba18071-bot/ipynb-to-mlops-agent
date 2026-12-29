@@ -4,6 +4,7 @@ from typing import Literal, TypedDict
 from langgraph.graph import END, START, StateGraph
 
 from app.schemas import DiffReport, NotebookIR
+from src.agent.debugger import debug_project_files
 from src.agent.judge import judge_generated_project
 from src.agent.llm_client import LLMClient
 from src.agent.refactorer import (
@@ -31,6 +32,7 @@ class PipelineState(TypedDict, total=False):
     app_name: str
     deploy_targets: list[str]
     max_repair_retries: int
+    max_debug_retries: int
     workspaces_dir: str
     enable_sandbox_verify: bool
     sandbox_image: str
@@ -46,6 +48,8 @@ class PipelineState(TypedDict, total=False):
 
     validation_errors: list[str]
     repair_attempts: int
+    debug_attempts: int
+    debug_history: list[dict[str, object]]
     judge_approved: bool
     judge_score: float
     judge_feedback: list[str]
@@ -208,10 +212,63 @@ def build_pipeline_graph(llm_client: LLMClient | None = None):
         logs.append(
             f"sandbox: executed={res.executed}, passed={res.passed}"
         )
+        debug_history = list(state.get("debug_history", []))
+        if res.executed and res.passed and debug_history:
+            debug_history[-1] = {**debug_history[-1], "resolved": True}
         return {
             "sandbox_executed": res.executed,
             "sandbox_passed": res.passed if res.executed else None,
             "sandbox_output": res.output,
+            "debug_history": debug_history,
+            "stage_logs": logs,
+        }
+
+    def debug_node(state: PipelineState) -> dict:
+        if llm_client is None:
+            raise RuntimeError("LLMClient is required to run debug_node.")
+        attempts = state.get("debug_attempts", 0) + 1
+        result = debug_project_files(
+            failure_output=state.get("sandbox_output") or "",
+            files=state["files"],
+            llm_client=llm_client,
+            ir=state.get("ir"),
+            infra_files=state.get("infra_files"),
+        )
+        entry: dict[str, object] = {
+            "attempt": attempts,
+            "source": "sandbox",
+            "error_type": result.diagnosis.error_type,
+            "summary": result.diagnosis.summary,
+            "failing_files": result.diagnosis.failing_files,
+            "patched_files": result.patched_paths,
+            "validation_ok": len(result.validation_errors) == 0,
+            "judge_ok": result.judge_approved,
+            "resolved": False,
+        }
+        history = [*list(state.get("debug_history", [])), entry]
+        warnings = list(state.get("warnings", [])) + result.rejected_warnings
+        logs = list(state.get("stage_logs", []))
+        logs.append(
+            f"debug: attempt {attempts} diagnosed {result.diagnosis.error_type}, "
+            f"patched={len(result.patched_paths)} file(s), "
+            f"validate_ok={len(result.validation_errors) == 0}, judge_ok={result.judge_approved}"
+        )
+        updated_py = {
+            k: v
+            for k, v in result.updated_files.items()
+            if k.endswith(".py") and k != "src/mlflow_utils.py"
+        }
+        return {
+            "generated_py": updated_py,
+            "files": result.updated_files,
+            "validation_errors": result.validation_errors,
+            "judge_approved": result.judge_approved,
+            "judge_score": result.judge_score,
+            "judge_feedback": result.judge_feedback,
+            "judge_checks": result.judge_checks,
+            "debug_attempts": attempts,
+            "debug_history": history,
+            "warnings": warnings,
             "stage_logs": logs,
         }
 
@@ -250,6 +307,8 @@ def build_pipeline_graph(llm_client: LLMClient | None = None):
             inferred_dependencies=state.get("inferred_dependencies", []),
             warnings=warnings,
             repair_attempts=attempts,
+            debug_attempts=state.get("debug_attempts", 0),
+            debug_history=list(state.get("debug_history", [])),
             validation_passed=validation_passed,
             judge_approved=judge_approved,
             judge_score=judge_score,
@@ -300,6 +359,16 @@ def build_pipeline_graph(llm_client: LLMClient | None = None):
             return "repair"
         return "sandbox"
 
+    def route_after_sandbox(state: PipelineState) -> Literal["debug", "package"]:
+        if (
+            state.get("sandbox_executed", False)
+            and state.get("sandbox_passed") is False
+            and llm_client is not None
+            and state.get("debug_attempts", 0) < state.get("max_debug_retries", 2)
+        ):
+            return "debug"
+        return "package"
+
     builder = StateGraph(PipelineState)
     builder.add_node("ingest", ingest_node)
     builder.add_node("refactor", refactor_node)
@@ -307,6 +376,7 @@ def build_pipeline_graph(llm_client: LLMClient | None = None):
     builder.add_node("repair", repair_node)
     builder.add_node("judge", judge_node)
     builder.add_node("sandbox", sandbox_node)
+    builder.add_node("debug", debug_node)
     builder.add_node("package", package_node)
 
     builder.add_edge(START, "ingest")
@@ -323,7 +393,12 @@ def build_pipeline_graph(llm_client: LLMClient | None = None):
         {"repair": "repair", "sandbox": "sandbox"},
     )
     builder.add_edge("repair", "validate")
-    builder.add_edge("sandbox", "package")
+    builder.add_conditional_edges(
+        "sandbox",
+        route_after_sandbox,
+        {"debug": "debug", "package": "package"},
+    )
+    builder.add_edge("debug", "sandbox")
     builder.add_edge("package", END)
 
     return builder.compile()

@@ -211,6 +211,18 @@ class JobStore:
             conn.commit()
         return deleted
 
+    def update_diff_report(self, job_id: str, diff_report: DiffReport) -> None:
+        validate_job_id(job_id)
+        now = _utc_now()
+        p = self._ph
+        with self._lock, self._connect() as conn:
+            self._exec(
+                conn,
+                f"UPDATE jobs SET diff_report_json = {p}, warnings_json = {p}, updated_at = {p} WHERE job_id = {p}",
+                (diff_report.model_dump_json(), json.dumps(diff_report.warnings), now, job_id),
+            )
+            conn.commit()
+
     def create_api_key(
         self,
         key_hash: str,

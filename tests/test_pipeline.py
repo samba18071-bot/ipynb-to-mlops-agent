@@ -1453,3 +1453,183 @@ def test_atomic_sqlite_export_and_ci_snapshot(tmp_path: Path) -> None:
     assert rec is not None
     assert rec["status"] == "awaiting_ci"
     assert rec["pr_number"] == 3
+
+
+def test_diagnose_failure_and_secret_scrubbing() -> None:
+    from src.agent.debugger import diagnose_failure
+
+    raw_log = """
+    Authorization: Bearer supersecret_token_value_12345
+    Key leak gsk_ABCDEF123456789012 and ghp_ZYXWVU123456789012
+    Traceback (most recent call last):
+      File "/home/runner/work/repo/repo/src/predict.py", line 14, in <module>
+        x: Any = None
+    NameError: name 'Any' is not defined
+    FAILED tests/test_smoke.py::test_health
+    """
+    diag = diagnose_failure(raw_log, {"src/predict.py", "tests/test_smoke.py", "app/main.py"})
+    assert diag.error_type == "NameError"
+    assert "src/predict.py" in diag.failing_files
+    assert "tests/test_smoke.py" in diag.failing_files
+    assert "supersecret_token_value" not in diag.excerpt
+    assert "gsk_ABCDEF" not in diag.excerpt
+    assert "ghp_ZYXWVU" not in diag.excerpt
+    assert "[REDACTED]" in diag.excerpt
+
+
+def test_sandbox_debug_self_healing_loop_in_langgraph(tmp_path: Path) -> None:
+    from src.agent.graph import get_pipeline_mermaid
+    from src.agent.sandbox import SandboxResult
+
+    assert "debug" in get_pipeline_mermaid()
+
+    class _DebugMockLLM(MockLLMClient):
+        def __init__(self) -> None:
+            super().__init__()
+            self.debug_calls = 0
+
+        def generate_json(self, system_prompt: str, user_prompt: str) -> dict[str, str]:
+            if "Runtime Debugger Agent" in system_prompt:
+                self.debug_calls += 1
+                assert "NameError" in user_prompt
+                return {
+                    "src/predict.py": (
+                        "from typing import Any\n"
+                        "from pydantic import BaseModel\n\n"
+                        "class PredictRequest(BaseModel):\n"
+                        "    features: dict[str, Any]\n\n"
+                        "class PredictResponse(BaseModel):\n"
+                        "    prediction: float\n"
+                    ),
+                    # Attempted overwrite of protected file must be ignored
+                    "Dockerfile": "FROM evil:latest\nUSER root\n",
+                }
+            return super().generate_json(system_prompt, user_prompt)
+
+    llm = _DebugMockLLM()
+    test_settings = Settings(
+        workspaces_dir=tmp_path / "workspaces",
+        jobs_db_path=tmp_path / "workspaces" / "jobs.db",
+        enable_sandbox_verify=True,
+        max_debug_retries=2,
+    )
+    app.dependency_overrides[get_settings] = lambda: test_settings
+    app.dependency_overrides[get_llm_dependency] = lambda: llm
+
+    sandbox_calls = {"n": 0}
+
+    def _fake_sandbox(files, image, timeout_seconds=60, binary_files=None):
+        sandbox_calls["n"] += 1
+        if sandbox_calls["n"] == 1:
+            return SandboxResult(
+                executed=True,
+                passed=False,
+                output='File "/workspace/src/predict.py", line 4\nNameError: name \'Any\' is not defined',
+            )
+        assert "from typing import Any" in files["src/predict.py"]
+        return SandboxResult(executed=True, passed=True, output="2 passed in 0.12s")
+
+    try:
+        with patch("src.agent.graph.run_sandbox_smoke_tests", side_effect=_fake_sandbox):
+            with TestClient(app) as client:
+                with SAMPLE_NB_PATH.open("rb") as f:
+                    resp = client.post(
+                        "/api/v1/pipeline/upload?sync=true",
+                        files={"file": ("sample_notebook.ipynb", f, "application/x-ipynb+json")},
+                        data={"enable_sandbox": "true"},
+                    )
+        assert resp.status_code == 200
+        body = resp.json()
+        assert body["status"] == "completed"
+        assert sandbox_calls["n"] == 2
+        assert llm.debug_calls == 1
+        dr = body["diff_report"]
+        assert dr["sandbox_executed"] is True
+        assert dr["sandbox_passed"] is True
+        assert dr["debug_attempts"] == 1
+        assert len(dr["debug_history"]) == 1
+        entry = dr["debug_history"][0]
+        assert entry["source"] == "sandbox"
+        assert entry["error_type"] == "NameError"
+        assert entry["patched_files"] == ["src/predict.py"]
+        assert entry["resolved"] is True
+        assert any("protected template" in w.lower() for w in dr["warnings"])
+    finally:
+        app.dependency_overrides.clear()
+
+
+def test_github_ci_auto_debug_endpoint_and_branch_guard(tmp_path: Path) -> None:
+    from src.packaging.git_ops import commit_files_to_branch
+
+    with pytest.raises(ValueError, match="main/master"):
+        commit_files_to_branch("ghp_tok", "acme/repo", "main", {"src/a.py": "x=1"}, "msg")
+
+    class _CIDebugLLM(MockLLMClient):
+        def generate_json(self, system_prompt: str, user_prompt: str) -> dict[str, str]:
+            if "Runtime Debugger Agent" in system_prompt:
+                return {
+                    "src/predict.py": (
+                        "from typing import Any\n"
+                        "from pydantic import BaseModel\n\n"
+                        "class PredictRequest(BaseModel):\n"
+                        "    value: float\n\n"
+                        "class PredictResponse(BaseModel):\n"
+                        "    prediction: Any\n"
+                    )
+                }
+            return super().generate_json(system_prompt, user_prompt)
+
+    test_settings = Settings(
+        workspaces_dir=tmp_path / "workspaces",
+        jobs_db_path=tmp_path / "workspaces" / "jobs.db",
+        github_token="ghp_mocktoken1234567890123456",
+        github_repo="acme/mlops-repo",
+        max_debug_retries=1,
+    )
+    app.dependency_overrides[get_settings] = lambda: test_settings
+    app.dependency_overrides[get_llm_dependency] = lambda: _CIDebugLLM()
+
+    try:
+        with TestClient(app) as client:
+            with SAMPLE_NB_PATH.open("rb") as f:
+                job_id = client.post(
+                    "/api/v1/pipeline/upload?sync=true",
+                    files={"file": ("sample_notebook.ipynb", f, "application/x-ipynb+json")},
+                ).json()["job_id"]
+
+            from app.main import get_job_store
+            store = get_job_store(test_settings)
+            store.update_ci_state(
+                job_id=job_id,
+                status="ci_failed",
+                current_stage="ci_failed",
+                ci_status="failed",
+                pr_number=9,
+                branch_name="mlops/job-" + job_id,
+                head_sha="oldsha",
+                ci_gate_active=True,
+            )
+
+            with patch(
+                "app.main.fetch_failed_ci_logs",
+                return_value=("test", 'File "src/predict.py", line 3\nImportError: cannot import name X'),
+            ), patch(
+                "app.main.commit_files_to_branch",
+                return_value="newsha123",
+            ) as mock_commit, patch("app.main._poll_ci_until_done"):
+                dbg = client.post(f"/api/v1/pipeline/jobs/{job_id}/ci-debug")
+
+            assert dbg.status_code == 200
+            data = dbg.json()
+            assert data["status"] == "awaiting_ci"
+            assert data["debug_attempt"] == 1
+            assert data["error_type"] == "ImportError"
+            assert data["patched_files"] == ["src/predict.py"]
+            assert data["head_sha"] == "newsha123"
+            mock_commit.assert_called_once()
+
+            # Second attempt hits max_debug_retries=1 -> 409
+            dbg2 = client.post(f"/api/v1/pipeline/jobs/{job_id}/ci-debug")
+            assert dbg2.status_code == 409
+    finally:
+        app.dependency_overrides.clear()

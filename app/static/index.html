@@ -545,8 +545,8 @@
 
     .flow-grid {
       display: grid;
-      grid-template-columns: repeat(9, minmax(84px, 1fr));
-      gap: 8px;
+      grid-template-columns: repeat(10, minmax(76px, 1fr));
+      gap: 7px;
       overflow-x: auto;
       padding: 6px 2px 10px;
     }
@@ -773,6 +773,18 @@
     .judge-item strong { display: block; font-size: 12px; color: var(--text); }
     .judge-item span { display: block; font-size: 11px; color: var(--muted); }
     .job-row-actions { display: flex; justify-content: space-between; align-items: center; gap: 8px; margin-top: 4px; }
+    .dbg-list { display: flex; flex-direction: column; gap: 8px; margin-top: 8px; }
+    .dbg-item {
+      padding: 10px 12px;
+      border-radius: var(--radius-sm);
+      border: 1px solid var(--border);
+      background: var(--bg);
+      font-size: 12px;
+    }
+    .dbg-item.resolved { border-color: rgba(45, 212, 160, 0.45); }
+    .dbg-item.retrying { border-color: rgba(245, 185, 66, 0.45); }
+    .dbg-top { display: flex; justify-content: space-between; align-items: center; gap: 8px; flex-wrap: wrap; }
+    .dbg-files { display: flex; gap: 6px; flex-wrap: wrap; margin-top: 6px; }
     .warn-list { margin: 8px 0 0; padding-left: 18px; font-size: 12.5px; color: var(--warn); }
 
     /* Step 4 CI/CD Track */
@@ -1109,6 +1121,14 @@
         <ul class="warn-list" id="buildErrorsList"></ul>
       </div>
 
+      <div class="card" id="debugTimelineCard" style="display:none;">
+        <div style="display:flex;justify-content:space-between;align-items:center;gap:10px;">
+          <h3 style="margin:0;">Self-Healing Debug Timeline</h3>
+          <span class="chip tabular" id="debugCountChip">0 attempts</span>
+        </div>
+        <div class="dbg-list" id="debugTimelineList"></div>
+      </div>
+
       <div class="step-nav">
         <div class="nav-group">
           <button type="button" class="btn" id="backToStep1Btn">← Upload New</button>
@@ -1212,6 +1232,10 @@
               Lock download until CI/CD passes
             </label>
             <label class="check-row">
+              <input type="checkbox" id="autoDebugCi" checked />
+              Auto-debug failed PR checks (max 2 retries)
+            </label>
+            <label class="check-row">
               <input type="checkbox" id="prConfirm" />
               I confirm pushing this reviewed repo.
             </label>
@@ -1232,7 +1256,9 @@
           <h4>GitHub Actions Checks</h4>
           <p class="muted" id="ciPollHint" style="margin:0;">Waiting for a PR to be opened.</p>
           <div id="ciChecksList" style="display:flex;flex-direction:column;gap:8px;"></div>
+          <div id="ciDebugBox" style="display:none;margin-top:4px;"></div>
           <div style="display:flex;gap:8px;flex-wrap:wrap;margin-top:auto;">
+            <button type="button" class="btn primary sm" id="ciAutoDebugBtn" style="display:none;">Auto-Debug Failed CI →</button>
             <button type="button" class="btn sm" id="refreshCiBtn" style="display:none;">Refresh Status</button>
             <a class="btn sm" id="runLink" target="_blank" rel="noopener noreferrer" style="display:none;">Actions Run ↗</a>
           </div>
@@ -1371,7 +1397,8 @@
       { id: "validate", label: "validate", desc: "Runs AST syntax checks, import hygiene, secret scanning, and blocked-pattern security rules." },
       { id: "repair", label: "repair", desc: "Feeds targeted validation or judge failures back to the LLM (bounded retry loop, max 3)." },
       { id: "judge", label: "judge", desc: "14-check AST/YAML Judge verifying health/predict routes, MLflow, Docker hardening, and OIDC CI/CD." },
-      { id: "sandbox", label: "sandbox", desc: "Optionally runs pytest smoke tests inside an isolated read-only, no-network Docker container." },
+      { id: "sandbox", label: "sandbox", desc: "Runs pytest smoke tests inside an isolated read-only, no-network Docker container." },
+      { id: "debug", label: "debug", desc: "Self-healing debugger: parses tracebacks, patches only broken .py files, re-validates via Judge, and re-tests." },
       { id: "package", label: "package", desc: "Writes the isolated workspace, diff_report.json, and downloadable .zip archive to storage." },
       { id: "ci_cd", label: "ci_cd", desc: "Tracks GitHub Actions pull request checks and post-merge cloud deployment workflows." },
       { id: "done", label: "done", desc: "All requested stages finished and artifacts are ready to download or live in the cloud." },
@@ -1957,6 +1984,28 @@
       else pollHint.textContent = hasPr ? "Waiting for workflow run to register…" : "Open a PR in Phase 1 to start checks.";
 
       document.getElementById("refreshCiBtn").style.display = data.branch_name && data.status !== "deployed" ? "inline-flex" : "none";
+      const maxDbg = Number(appConfig.max_debug_retries || 2);
+      const usedDbg = data.diff_report ? Number(data.diff_report.debug_attempts || 0) : 0;
+      const autoDbgBtn = document.getElementById("ciAutoDebugBtn");
+      autoDbgBtn.style.display = (data.status === "ci_failed" && data.branch_name && usedDbg < maxDbg) ? "inline-flex" : "none";
+      autoDbgBtn.disabled = false;
+      autoDbgBtn.textContent = "Auto-Debug Failed CI (" + usedDbg + "/" + maxDbg + ") →";
+      const ciDebugBox = document.getElementById("ciDebugBox");
+      ciDebugBox.textContent = "";
+      const dbgHist = (data.diff_report && data.diff_report.debug_history) || [];
+      if (dbgHist.length) {
+        ciDebugBox.style.display = "block";
+        dbgHist.slice(-3).forEach((entry) => {
+          const item = el("div", "dbg-item " + (entry.resolved ? "resolved" : "retrying"));
+          item.appendChild(el("div", "muted", (entry.source === "github_ci" ? "CI" : "SANDBOX") + " #" + entry.attempt + " · " + entry.error_type + (entry.resolved ? " · RESOLVED" : "")));
+          if (entry.patched_files && entry.patched_files.length) {
+            item.appendChild(el("div", "job-sub", "Patched: " + entry.patched_files.join(", ")));
+          }
+          ciDebugBox.appendChild(item);
+        });
+      } else {
+        ciDebugBox.style.display = "none";
+      }
       const completeBtn = document.getElementById("completeBtn");
       completeBtn.style.display = data.status === "ci_passed" && data.pr_number ? "inline-flex" : "none";
       completeBtn.disabled = false;
@@ -2047,6 +2096,33 @@
       const buildErrs = document.getElementById("buildErrorsList");
       buildErrs.textContent = "";
       if (data.error) buildErrs.appendChild(el("li", "err-box", data.error));
+
+      const dbgCard = document.getElementById("debugTimelineCard");
+      const dbgList = document.getElementById("debugTimelineList");
+      dbgList.textContent = "";
+      const hist = (data.diff_report && data.diff_report.debug_history) || [];
+      if (hist.length) {
+        dbgCard.style.display = "block";
+        document.getElementById("debugCountChip").textContent = hist.length + " attempt(s)";
+        hist.forEach((entry) => {
+          const item = el("div", "dbg-item " + (entry.resolved ? "resolved" : "retrying"));
+          const top = el("div", "dbg-top");
+          top.appendChild(el("strong", "", "#" + entry.attempt + " · " + (entry.error_type || "Error")));
+          const srcLabel = entry.source === "github_ci" ? "GITHUB CI" : "SANDBOX";
+          top.appendChild(el("span", "badge " + (entry.resolved ? "completed" : "awaiting_ci"), srcLabel + (entry.resolved ? " · RESOLVED" : "")));
+          item.appendChild(top);
+          if (entry.summary) item.appendChild(el("div", "muted", entry.summary));
+          const filesWrap = el("div", "dbg-files");
+          (entry.patched_files || []).forEach((f) => filesWrap.appendChild(el("span", "chip", "patched: " + f)));
+          if (entry.validation_ok === false) filesWrap.appendChild(el("span", "badge failed", "validate failed"));
+          else filesWrap.appendChild(el("span", "badge completed", "validate ok"));
+          if (entry.judge_ok) filesWrap.appendChild(el("span", "badge completed", "judge ok"));
+          item.appendChild(filesWrap);
+          dbgList.appendChild(item);
+        });
+      } else {
+        dbgCard.style.display = "none";
+      }
 
       if (data.status !== "running" && data.status !== "queued") stopElapsedTimer();
 
@@ -2411,6 +2487,22 @@
     /* Inline Release Actions */
     document.getElementById("connectGhInlineBtn").addEventListener("click", openGithubModal);
     document.getElementById("refreshCiBtn").addEventListener("click", () => { if (activeJobId) pollCiStatus(activeJobId); });
+    document.getElementById("ciAutoDebugBtn").addEventListener("click", async () => {
+      const btn = document.getElementById("ciAutoDebugBtn");
+      const err = document.getElementById("actionHint");
+      btn.disabled = true;
+      btn.textContent = "Diagnosing & patching…";
+      const res = await fetch("/api/v1/pipeline/jobs/" + encodeURIComponent(activeJobId) + "/ci-debug", { method: "POST" });
+      const body = await res.json();
+      if (!res.ok) {
+        btn.disabled = false;
+        err.textContent = body.detail || "Auto-debug failed.";
+        showToast(body.detail || "Auto-debug failed", "warn");
+        return;
+      }
+      showToast(body.message || "Patch pushed — watching CI!", body.status === "awaiting_ci" ? "ok" : "warn");
+      await selectJob(activeJobId, false);
+    });
     document.getElementById("prSubmitBtn").addEventListener("click", async () => {
       const err = document.getElementById("prError");
       err.textContent = "";
@@ -2422,6 +2514,7 @@
           branch_name: document.getElementById("prBranch").value.trim(),
           pr_title: document.getElementById("prTitle").value.trim(),
           gate_on_ci: document.getElementById("gateOnCi").checked,
+          auto_debug: document.getElementById("autoDebugCi").checked,
         }),
       });
       const body = await res.json();

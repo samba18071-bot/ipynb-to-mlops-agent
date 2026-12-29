@@ -39,6 +39,8 @@ class DiffReport(BaseModel):
     inferred_dependencies: list[str] = Field(default_factory=list)
     warnings: list[str] = Field(default_factory=list)
     repair_attempts: int = 0
+    debug_attempts: int = 0
+    debug_history: list[dict[str, object]] = Field(default_factory=list)
     validation_passed: bool = False
     judge_approved: bool = False
     judge_score: float = 0.0
@@ -108,6 +110,18 @@ class DeployRequest(BaseModel):
     branch_name: str | None = None
     pr_title: str | None = None
     gate_on_ci: bool = True
+    auto_debug: bool = True
+
+
+class CIDebugResponse(BaseModel):
+    job_id: str
+    status: str
+    debug_attempt: int
+    max_debug_retries: int
+    error_type: str
+    patched_files: list[str] = Field(default_factory=list)
+    head_sha: str | None = None
+    message: str
 
 
 class DeployResponse(BaseModel):

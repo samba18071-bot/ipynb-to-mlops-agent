@@ -9,14 +9,14 @@ FastAPI control plane orchestrated with **LangGraph** that ingests a Jupyter Not
 
 ## Architecture (LangGraph)
 
-`START -> ingest -> refactor -> validate <-> repair -> judge <-> repair -> sandbox -> package -> END`
+`START -> ingest -> refactor -> validate <-> repair -> judge <-> repair -> sandbox <-> debug -> package -> END`
 
 1. **Safe Ingestion (`ingest`):** Parses `.ipynb` with `nbformat` (stripping outputs, magics, Colab calls, paths, and GPU assumptions) **or** statically inspects uploaded `.pkl` model artifacts with `pickletools.genops()` (never unpickling untrusted code on the control plane; blocks dangerous executable globals like `os.system`, `subprocess`, `eval`/`exec`, and `__import__`, extracts framework/feature hints, and bundles validated artifacts at `models/model.pkl`). Emits `NotebookIR`.
 2. **AI Refactoring Agent (`refactor`):** Calls an OpenAI-compatible LLM (`LLM_PROVIDER`, `LLM_API_KEY`, `LLM_MAX_TOKENS`) to generate `src/data.py`, `src/train.py`, `src/predict.py`, `app/main.py`, and `tests/test_smoke.py`. Deterministic templates (`Dockerfile`, `.dockerignore`, `.dvcignore`, `dvc.yaml`, `requirements.txt`, `src/mlflow_utils.py`, `.github/workflows/ci-cd.yml`) are rendered separately and protected from LLM overrides.
 3. **Static & Security Validation (`validate`):** Checks path safety, AST syntax, forbidden patterns (`eval`/`exec`/`os.system`, leftover magics, `google.colab` imports, and hardcoded secrets).
 4. **14-Check Judge Gate (`judge`):** AST/YAML-verifies required artifacts, `GET /health` & `POST /predict` routes, MLflow import, Pydantic `BaseModel` schemas, zero leaked hardcoded paths, multi-stage non-root `Dockerfile`, valid parsed YAML OIDC + `environment: production` GitHub Actions (`azure/login@v2` step + `workflow_dispatch`), `test_*` smoke tests, normalized `requirements.txt` packages, no import-time `joblib/pickle/torch.load()`, Pydantic v2 validators / modern XGBoost args, FastAPI `lifespan` (no `@app.on_event`), no `.fit_transform()` leakage before `train_test_split()`, and robust `pd.to_datetime()` parsing (no `.str.split("/")`).
 5. **Bounded Self-Repair (`repair`):** Sends compact targeted repair prompts back to the LLM (up to `MAX_REPAIR_RETRIES=3`), merging partial fixes safely while protecting infra templates.
-6. **Isolated Sandbox Verification (`sandbox`):** When `ENABLE_SANDBOX_VERIFY=true`, executes `pytest -q tests/test_smoke.py` inside a locked-down ephemeral Docker container (`--network=none`, `--read-only`, `--cap-drop=ALL`, `--security-opt no-new-privileges`, `--user 10001:10001`, `--memory=512m`, `--cpus=1`, read-only repo mount).
+6. **Isolated Sandbox Tester & Self-Healing Debugger (`sandbox` ⇄ `debug`):** When `ENABLE_SANDBOX_VERIFY=true`, executes `pytest -q tests/test_smoke.py` inside a locked-down ephemeral Docker container (`--network=none`, `--read-only`, `--cap-drop=ALL`, `--security-opt no-new-privileges`, `--user 10001:10001`, `--memory=512m`, `--cpus=1`, read-only repo mount). On failure, the `debug` node scrubs secrets, parses the traceback, patches **only** failing `.py` files (never protected infra templates), re-runs `validate` + `judge`, and loops back to `sandbox` (up to `MAX_DEBUG_RETRIES=2`). For hosted cloud PRs, the **GitHub Actions Auto-Debugger** (`POST /api/v1/pipeline/jobs/{job_id}/ci-debug` or `auto_debug=true` on `/deploy`) fetches failing Actions logs, pushes a verified fix commit to the PR branch (never `main`), and keeps watching CI.
 7. **Packaging (`package`):** Persists job state in SQLite (`workspaces/jobs.db`), writes isolated workspaces to `workspaces/<job_id>/`, emits `diff_report.json`, and builds a downloadable `.zip` archive (with optional GitHub PR publishing).
 
 ## Running Locally (Docker Compose or Uvicorn)
@@ -75,7 +75,8 @@ pytest -v
 - `GET /api/v1/pipeline/jobs/{job_id}/events` — Server-Sent Events (`text/event-stream`) streaming live stage transitions
 - `GET /api/v1/pipeline/jobs/{job_id}/download` — Download packaged MLOps repo as `.zip`
 - `DELETE /api/v1/pipeline/jobs/{job_id}` — Delete a tenant-owned job, workspace, and Blob archive
-- `POST /api/v1/pipeline/jobs/{job_id}/deploy` — Push to a GitHub branch and open a PR (requires `confirm=true`, `GITHUB_TOKEN`, and `GITHUB_REPO`)
+- `POST /api/v1/pipeline/jobs/{job_id}/deploy` — Push to a GitHub branch and open a PR (supports `gate_on_ci=true` and `auto_debug=true`)
+- `POST /api/v1/pipeline/jobs/{job_id}/ci-debug` — Trigger the self-healing GitHub Actions PR auto-debugger on a failed PR branch
 
 ## Multi-Cloud CI/CD Targets (GitHub GHCR, Azure & AWS)
 

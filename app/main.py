@@ -27,6 +27,7 @@ from app.schemas import (
     AuthLoginRequest,
     AuthRegisterRequest,
     AuthSessionResponse,
+    CIDebugResponse,
     CIStatusResponse,
     CompleteJobRequest,
     DeployRequest,
@@ -41,6 +42,7 @@ from app.schemas import (
     LLMConnectResponse,
     UploadResponse,
 )
+from src.agent.debugger import debug_project_files
 from src.agent.graph import build_pipeline_graph, get_pipeline_mermaid
 from src.agent.llm_client import LLMClient, OpenAICompatibleLLMClient, get_llm_client
 from src.auth import (
@@ -58,6 +60,8 @@ from src.ingestion.pickle_inspector import parse_pickle_bytes
 from src.ingestion.project_inspector import parse_project_zip_bytes
 from src.observability import MetricsRegistry, log_json_event, request_observability_middleware
 from src.packaging.git_ops import (
+    commit_files_to_branch,
+    fetch_failed_ci_logs,
     get_branch_ci_status,
     merge_pull_request,
     publish_workspace_to_github,
@@ -368,6 +372,7 @@ def _run_pipeline_job(
         "app_name": app_name,
         "deploy_targets": deploy_targets,
         "max_repair_retries": settings.max_repair_retries,
+        "max_debug_retries": settings.max_debug_retries,
         "workspaces_dir": str(settings.workspaces_dir),
         "enable_sandbox_verify": enable_sandbox,
         "sandbox_image": settings.sandbox_image,
@@ -430,6 +435,143 @@ def _run_pipeline_job(
         raise
 
 
+def _run_ci_auto_debug(
+    job_id: str,
+    token: SecretStr,
+    repo: str,
+    branch_name: str,
+    head_sha: str | None,
+    llm_client: LLMClient,
+    settings: Settings,
+    store: JobStore,
+    obj_store: ObjectStore | None = None,
+) -> CIDebugResponse:
+    """Fetch failing GitHub Actions logs, apply a Judge-verified patch, and push back to PR branch."""
+    rec = store.get_job(job_id)
+    if rec is None:
+        raise ValueError(f"Job {job_id} not found")
+    diff: DiffReport | None = rec.get("diff_report")
+    if diff is None:
+        raise ValueError(f"Job {job_id} has no diff_report to debug.")
+    if diff.debug_attempts >= settings.max_debug_retries:
+        raise RuntimeError(
+            f"Auto-debug retry budget exhausted ({diff.debug_attempts}/{settings.max_debug_retries})."
+        )
+
+    state = load_job_state(settings.workspaces_dir, job_id)
+    project_dir: Path = state["project_dir"]
+    files: dict[str, str] = {}
+    skip_parts = {"__pycache__", ".pytest_cache", "mlruns"}
+    for fp in sorted(project_dir.rglob("*")):
+        if not fp.is_file():
+            continue
+        rel = fp.relative_to(project_dir)
+        if any(part in skip_parts for part in rel.parts) or fp.suffix.lower() in {".pyc", ".pkl", ".joblib", ".pt", ".pth", ".h5", ".onnx"}:
+            continue
+        try:
+            files[rel.as_posix()] = fp.read_text(encoding="utf-8")
+        except UnicodeDecodeError:
+            continue
+
+    job_name, fail_log = fetch_failed_ci_logs(token, repo, branch_name, head_sha=head_sha)
+    result = debug_project_files(
+        failure_output=fail_log,
+        files=files,
+        llm_client=llm_client,
+    )
+    attempt_num = diff.debug_attempts + 1
+    entry: dict[str, object] = {
+        "attempt": attempt_num,
+        "source": "github_ci",
+        "job_name": job_name,
+        "error_type": result.diagnosis.error_type,
+        "summary": result.diagnosis.summary,
+        "failing_files": result.diagnosis.failing_files,
+        "patched_files": result.patched_paths,
+        "validation_ok": len(result.validation_errors) == 0,
+        "judge_ok": result.judge_approved,
+        "resolved": False,
+    }
+    updated_diff = diff.model_copy(
+        update={
+            "debug_attempts": attempt_num,
+            "debug_history": [*diff.debug_history, entry],
+            "validation_passed": len(result.validation_errors) == 0,
+            "judge_approved": result.judge_approved,
+            "judge_score": result.judge_score,
+            "judge_feedback": result.judge_feedback,
+            "judge_checks": result.judge_checks,
+            "warnings": list(diff.warnings) + result.rejected_warnings,
+        }
+    )
+
+    if not result.patched_paths or result.validation_errors:
+        store.update_diff_report(job_id, updated_diff)
+        (project_dir.parent / "diff_report.json").write_text(updated_diff.model_dump_json(indent=2), encoding="utf-8")
+        reason = (
+            f"Patch failed static validation: {'; '.join(result.validation_errors[:2])}"
+            if result.validation_errors
+            else "Debugger returned no safe Python file edits."
+        )
+        store.update_ci_state(
+            job_id=job_id,
+            status="ci_failed",
+            current_stage="ci_failed",
+            ci_status="failed",
+            append_log=f"debug: CI attempt {attempt_num}/{settings.max_debug_retries} skipped commit — {reason}",
+        )
+        _snapshot_sqlite_to_object_store(store, obj_store)
+        return CIDebugResponse(
+            job_id=job_id,
+            status="ci_failed",
+            debug_attempt=attempt_num,
+            max_debug_retries=settings.max_debug_retries,
+            error_type=result.diagnosis.error_type,
+            patched_files=[],
+            head_sha=head_sha,
+            message=reason,
+        )
+
+    patch_map = {p: result.updated_files[p] for p in result.patched_paths}
+    new_sha = commit_files_to_branch(
+        github_token=token,
+        github_repo=repo,
+        branch_name=branch_name,
+        files=patch_map,
+        commit_message=f"fix(ci): auto-debug {result.diagnosis.error_type} (attempt {attempt_num})",
+    )
+    for rel_path, content in patch_map.items():
+        target = project_dir / rel_path
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(content, encoding="utf-8")
+    (project_dir.parent / "diff_report.json").write_text(updated_diff.model_dump_json(indent=2), encoding="utf-8")
+    (project_dir / "diff_report.json").write_text(updated_diff.model_dump_json(indent=2), encoding="utf-8")
+    store.update_diff_report(job_id, updated_diff)
+    store.update_ci_state(
+        job_id=job_id,
+        status="awaiting_ci",
+        current_stage="ci_cd",
+        ci_status="pending",
+        head_sha=new_sha or head_sha,
+        ci_summary=[],
+        append_log=(
+            f"debug: CI attempt {attempt_num}/{settings.max_debug_retries} patched "
+            f"{', '.join(result.patched_paths)} ({result.diagnosis.error_type}) and pushed to {branch_name}"
+        ),
+    )
+    _snapshot_sqlite_to_object_store(store, obj_store)
+    return CIDebugResponse(
+        job_id=job_id,
+        status="awaiting_ci",
+        debug_attempt=attempt_num,
+        max_debug_retries=settings.max_debug_retries,
+        error_type=result.diagnosis.error_type,
+        patched_files=result.patched_paths,
+        head_sha=new_sha or head_sha,
+        message=f"Patched {', '.join(result.patched_paths)} and pushed to {branch_name}; watching CI re-run.",
+    )
+
+
 def _poll_ci_until_done(
     job_id: str,
     token: SecretStr,
@@ -438,18 +580,22 @@ def _poll_ci_until_done(
     head_sha: str | None,
     store: JobStore,
     obj_store: ObjectStore | None = None,
+    llm_client: LLMClient | None = None,
+    settings: Settings | None = None,
+    auto_debug: bool = False,
     max_polls: int = 60,
     interval_seconds: float = 10.0,
 ) -> None:
     import time
 
+    current_sha = head_sha
     for _ in range(max_polls):
         time.sleep(interval_seconds)
         rec = store.get_job(job_id)
         if rec is None or rec.get("status") != "awaiting_ci":
             return
         try:
-            res = get_branch_ci_status(token, repo, branch_name, head_sha=head_sha)
+            res = get_branch_ci_status(token, repo, branch_name, head_sha=current_sha)
         except Exception:
             continue
         if res.ci_status == "pending":
@@ -464,6 +610,11 @@ def _poll_ci_until_done(
             _snapshot_sqlite_to_object_store(store, obj_store)
             continue
         if res.ci_status == "passed":
+            diff: DiffReport | None = rec.get("diff_report")
+            if diff is not None and diff.debug_history:
+                updated_hist = list(diff.debug_history)
+                updated_hist[-1] = {**updated_hist[-1], "resolved": True}
+                store.update_diff_report(job_id, diff.model_copy(update={"debug_history": updated_hist}))
             store.update_ci_state(
                 job_id=job_id,
                 status="ci_passed",
@@ -486,6 +637,31 @@ def _poll_ci_until_done(
                 append_log="ci_cd: GitHub Actions check failed — completion blocked until resolved",
             )
             _snapshot_sqlite_to_object_store(store, obj_store)
+            can_debug = (
+                auto_debug
+                and llm_client is not None
+                and settings is not None
+                and not (isinstance(llm_client, OpenAICompatibleLLMClient) and not llm_client.is_configured)
+            )
+            if can_debug:
+                assert llm_client is not None and settings is not None
+                try:
+                    dbg = _run_ci_auto_debug(
+                        job_id=job_id,
+                        token=token,
+                        repo=repo,
+                        branch_name=branch_name,
+                        head_sha=current_sha,
+                        llm_client=llm_client,
+                        settings=settings,
+                        store=store,
+                        obj_store=obj_store,
+                    )
+                    if dbg.status == "awaiting_ci":
+                        current_sha = dbg.head_sha
+                        continue
+                except Exception as exc:
+                    log_json_event("ci_auto_debug_error", job_id=job_id, error=type(exc).__name__)
             return
 
 
@@ -768,6 +944,7 @@ def pipeline_config(
         "sandbox_default": settings.enable_sandbox_verify,
         "sandbox_image": settings.sandbox_image,
         "max_upload_mb": round(settings.max_upload_bytes / (1024 * 1024), 1),
+        "max_debug_retries": settings.max_debug_retries,
         "db_backend": "postgres" if settings.database_url else "sqlite",
         "storage_backend": settings.storage_backend.lower(),
         "queue_backend": "redis" if settings.redis_url else "thread",
@@ -1292,6 +1469,7 @@ def deploy_job_to_github(
     payload: DeployRequest,
     principal: TenantPrincipal = Depends(get_current_principal),
     settings: Settings = Depends(get_settings),
+    fallback_llm: LLMClient = Depends(get_llm_dependency),
     store: JobStore = Depends(get_job_store),
     obj_store: ObjectStore = Depends(get_object_store),
 ) -> DeployResponse:
@@ -1370,6 +1548,7 @@ def deploy_job_to_github(
             append_log=f"ci_cd: opened PR #{result.pr_number}; waiting for GitHub Actions to pass",
         )
         _snapshot_sqlite_to_object_store(store, obj_store)
+        llm_client = _resolve_llm_client(principal, settings, fallback_llm, store=store)
         _get_executor(settings.max_worker_threads).submit(
             _poll_ci_until_done,
             job_id,
@@ -1379,6 +1558,9 @@ def deploy_job_to_github(
             result.head_sha,
             store,
             obj_store,
+            llm_client,
+            settings,
+            payload.auto_debug,
         )
         return DeployResponse(
             job_id=job_id,
@@ -1491,6 +1673,81 @@ def refresh_ci_status(
         ci_run_url=rec.get("ci_run_url"),
         summary=rec.get("ci_summary", []),
     )
+
+
+@app.post("/api/v1/pipeline/jobs/{job_id}/ci-debug", response_model=CIDebugResponse)
+def trigger_ci_auto_debug(
+    job_id: str,
+    principal: TenantPrincipal = Depends(get_current_principal),
+    settings: Settings = Depends(get_settings),
+    fallback_llm: LLMClient = Depends(get_llm_dependency),
+    store: JobStore = Depends(get_job_store),
+    obj_store: ObjectStore = Depends(get_object_store),
+) -> CIDebugResponse:
+    """Manually trigger the self-healing GitHub Actions PR auto-debugger on a failed PR."""
+    try:
+        validate_job_id(job_id)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    rec = store.get_job(job_id)
+    if rec is None:
+        raise HTTPException(status_code=404, detail=f"Job {job_id} not found")
+    _assert_job_access(rec, principal)
+    branch_name = rec.get("branch_name")
+    if not branch_name:
+        raise HTTPException(status_code=400, detail="Job has no GitHub PR branch yet.")
+
+    token, repo, _, _, _ = _resolve_github_config(principal, settings, store=store)
+    if not _has_secret(token) or not repo:
+        raise HTTPException(status_code=400, detail="Connect GitHub first to auto-debug CI failures.")
+    llm_client = _resolve_llm_client(principal, settings, fallback_llm, store=store)
+    if isinstance(llm_client, OpenAICompatibleLLMClient) and not llm_client.is_configured:
+        raise HTTPException(status_code=503, detail="Configure an LLM key (BYOK) before auto-debugging CI.")
+    assert token is not None
+
+    try:
+        dbg = _run_ci_auto_debug(
+            job_id=job_id,
+            token=token,
+            repo=repo,
+            branch_name=branch_name,
+            head_sha=rec.get("head_sha"),
+            llm_client=llm_client,
+            settings=settings,
+            store=store,
+            obj_store=obj_store,
+        )
+    except RuntimeError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    except (ValueError, FileNotFoundError) as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except httpx.HTTPStatusError as exc:
+        raise HTTPException(
+            status_code=502,
+            detail=f"GitHub API returned HTTP {exc.response.status_code} during auto-debug.",
+        ) from exc
+    except httpx.HTTPError as exc:
+        raise HTTPException(
+            status_code=502,
+            detail=f"GitHub API failed during auto-debug: {type(exc).__name__}",
+        ) from exc
+
+    if dbg.status == "awaiting_ci":
+        _get_executor(settings.max_worker_threads).submit(
+            _poll_ci_until_done,
+            job_id,
+            token,
+            repo,
+            branch_name,
+            dbg.head_sha,
+            store,
+            obj_store,
+            llm_client,
+            settings,
+            False,
+        )
+    return dbg
 
 
 @app.post("/api/v1/pipeline/jobs/{job_id}/complete", response_model=DeployResponse)

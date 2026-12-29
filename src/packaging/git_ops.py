@@ -261,3 +261,96 @@ def merge_pull_request(
         resp = client.put(f"{api_base}/pulls/{pr_number}/merge", json=payload)
         resp.raise_for_status()
         return resp.json()
+
+
+def fetch_failed_ci_logs(
+    github_token: SecretStr | str,
+    github_repo: str,
+    branch_name: str,
+    head_sha: str | None = None,
+) -> tuple[str, str]:
+    """Download the scrubbed tail of the latest failed GitHub Actions job log for a branch."""
+    validate_repo_and_branch(github_repo, branch_name)
+    api_base = f"https://api.github.com/repos/{github_repo}"
+    fail_conclusions = {"failure", "cancelled", "timed_out", "action_required", "startup_failure"}
+
+    with httpx.Client(timeout=25.0, headers=_headers(github_token), follow_redirects=True) as client:
+        runs_resp = client.get(
+            f"{api_base}/actions/runs",
+            params={"branch": branch_name, "per_page": 10},
+        )
+        runs_resp.raise_for_status()
+        runs = runs_resp.json().get("workflow_runs") or []
+        if head_sha:
+            sha_runs = [r for r in runs if r.get("head_sha") == head_sha]
+            if sha_runs:
+                runs = sha_runs
+        failed_run = next((r for r in runs if r.get("conclusion") in fail_conclusions), None)
+        if failed_run is None:
+            return ("unknown", "")
+
+        run_id = failed_run["id"]
+        jobs_resp = client.get(f"{api_base}/actions/runs/{run_id}/jobs")
+        jobs_resp.raise_for_status()
+        jobs = jobs_resp.json().get("jobs") or []
+        failed_job = next((j for j in jobs if j.get("conclusion") in fail_conclusions), None)
+        if failed_job is None:
+            return (str(failed_run.get("name") or "workflow"), "")
+
+        job_id = failed_job["id"]
+        job_name = str(failed_job.get("name") or "job")
+        log_resp = client.get(f"{api_base}/actions/jobs/{job_id}/logs")
+        if log_resp.status_code != 200:
+            return (job_name, f"Failed job '{job_name}' returned HTTP {log_resp.status_code} for logs.")
+        lines = log_resp.text.splitlines()
+        tail = "\n".join(lines[-180:])
+        return (job_name, tail[-6000:] if len(tail) > 6000 else tail)
+
+
+def commit_files_to_branch(
+    github_token: SecretStr | str,
+    github_repo: str,
+    branch_name: str,
+    files: dict[str, str],
+    commit_message: str,
+) -> str:
+    """Update patched files on an existing PR branch via GitHub Contents API (never main/master)."""
+    validate_repo_and_branch(github_repo, branch_name)
+    if branch_name in {"main", "master"}:
+        raise ValueError("Refusing to auto-commit debug patches directly to main/master.")
+    if not files:
+        raise ValueError("No patched files provided to commit.")
+
+    api_base = f"https://api.github.com/repos/{github_repo}"
+    latest_sha = ""
+    with httpx.Client(timeout=25.0, headers=_headers(github_token)) as client:
+        for rel_path, content in sorted(files.items()):
+            clean_path = rel_path.lstrip("/")
+            if ".." in clean_path.split("/"):
+                raise ValueError(f"Unsafe patch path: {rel_path!r}")
+            existing_sha: str | None = None
+            get_resp = client.get(
+                f"{api_base}/contents/{quote(clean_path, safe='/')}",
+                params={"ref": branch_name},
+            )
+            if get_resp.status_code == 200:
+                existing_sha = get_resp.json().get("sha")
+            elif get_resp.status_code != 404:
+                get_resp.raise_for_status()
+
+            payload: dict[str, Any] = {
+                "message": commit_message,
+                "content": base64.b64encode(content.encode("utf-8")).decode("ascii"),
+                "branch": branch_name,
+            }
+            if existing_sha:
+                payload["sha"] = existing_sha
+            put_resp = client.put(
+                f"{api_base}/contents/{quote(clean_path, safe='/')}",
+                json=payload,
+            )
+            put_resp.raise_for_status()
+            commit_info = put_resp.json().get("commit") or {}
+            if commit_info.get("sha"):
+                latest_sha = str(commit_info["sha"])
+    return latest_sha
