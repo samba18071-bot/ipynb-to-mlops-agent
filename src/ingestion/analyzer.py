@@ -42,6 +42,13 @@ FRAMEWORK_MAP: dict[str, str] = {
     "mlflow": "mlflow",
     "scipy": "scipy",
     "statsmodels": "statsmodels",
+    "openai": "openai",
+    "anthropic": "anthropic",
+    "langchain": "langchain",
+    "chromadb": "chromadb",
+    "faiss": "faiss-cpu",
+    "sentence_transformers": "sentence-transformers",
+    "tiktoken": "tiktoken",
 }
 
 PINNED_VERSIONS: dict[str, str] = {
