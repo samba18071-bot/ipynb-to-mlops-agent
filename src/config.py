@@ -16,6 +16,11 @@ class Settings(BaseSettings):
     llm_model: str = "gpt-4o-mini"
     llm_base_url: str = "https://api.openai.com/v1"
     llm_max_tokens: int = 8192
+    llm_timeout_seconds: float = 120.0
+    ollama_fallback_enabled: bool = True
+    ollama_base_url: str = "http://localhost:11434/v1"
+    ollama_model: str = "qwen2.5:3b"
+    ollama_timeout_seconds: float = 180.0
 
     workspaces_dir: Path = Path("workspaces")
     jobs_db_path: Path = Path("workspaces/jobs.db")

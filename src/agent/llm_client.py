@@ -101,6 +101,10 @@ class OpenAICompatibleLLMClient:
         max_tokens: int = 8192,
         timeout: float = 120.0,
         metrics_callback: Callable[..., None] | None = None,
+        ollama_fallback_enabled: bool = False,
+        ollama_base_url: str = "http://localhost:11434/v1",
+        ollama_model: str = "qwen2.5:3b",
+        ollama_timeout: float = 180.0,
     ) -> None:
         raw_key = (
             api_key.get_secret_value()
@@ -113,23 +117,45 @@ class OpenAICompatibleLLMClient:
         self._max_tokens = max_tokens
         self._timeout = timeout
         self._metrics_callback = metrics_callback
+        self._ollama_fallback_enabled = ollama_fallback_enabled
+        self._ollama_base_url = ollama_base_url.rstrip("/")
+        self._ollama_model = ollama_model
+        self._ollama_timeout = ollama_timeout
+
+    @property
+    def _is_local_ollama(self) -> bool:
+        return "localhost:11434" in self._base_url or "127.0.0.1:11434" in self._base_url
 
     @property
     def is_configured(self) -> bool:
-        return bool(self._api_key)
+        return bool(self._api_key) or self._is_local_ollama or self._ollama_fallback_enabled
 
-    def generate_json(self, system_prompt: str, user_prompt: str) -> dict[str, str]:
-        if not self._api_key:
-            raise RuntimeError(
-                "LLM_API_KEY is not configured. Set LLM_API_KEY in environment or .env."
-            )
+    def _ollama_reachable(self) -> bool:
+        tags_url = re.sub(r"/v1/?$", "", self._ollama_base_url) + "/api/tags"
+        try:
+            with httpx.Client(timeout=2.5) as client:
+                r = client.get(tags_url)
+                return r.status_code == 200
+        except httpx.HTTPError:
+            return False
 
+    def _call_chat_completions(
+        self,
+        *,
+        base_url: str,
+        api_key: str,
+        model: str,
+        timeout: float,
+        system_prompt: str,
+        user_prompt: str,
+        allow_retries: bool = True,
+    ) -> dict[str, str]:
         headers = {
-            "Authorization": f"Bearer {self._api_key}",
+            "Authorization": f"Bearer {api_key}",
             "Content-Type": "application/json",
         }
         payload = {
-            "model": self._model,
+            "model": model,
             "response_format": {"type": "json_object"},
             "temperature": 0.1,
             "max_tokens": self._max_tokens,
@@ -138,33 +164,94 @@ class OpenAICompatibleLLMClient:
                 {"role": "user", "content": user_prompt},
             ],
         }
+        max_attempts = 6 if allow_retries else 2
+        with httpx.Client(timeout=timeout) as client:
+            response: httpx.Response | None = None
+            for attempt in range(max_attempts):
+                try:
+                    response = client.post(
+                        f"{base_url}/chat/completions",
+                        headers=headers,
+                        json=payload,
+                    )
+                except (httpx.ReadTimeout, httpx.ConnectTimeout):
+                    if attempt < 1:
+                        time.sleep(3.0)
+                        continue
+                    raise
+                if response.status_code in {429, 500, 502, 503, 504} and attempt < max_attempts - 1:
+                    wait_s = _retry_wait_seconds(dict(response.headers), attempt, response.status_code)
+                    time.sleep(wait_s)
+                    continue
+                response.raise_for_status()
+                break
+            assert response is not None
+            data = response.json()
+
+        try:
+            content = data["choices"][0]["message"]["content"]
+        except (KeyError, IndexError, TypeError) as exc:
+            raise ValueError("LLM response did not contain choices[0].message.content.") from exc
+        parsed = _parse_json_object(content)
+        if self._metrics_callback is not None:
+            usage = data.get("usage") or {}
+            p_tok = int(usage.get("prompt_tokens") or max(1, (len(system_prompt) + len(user_prompt)) // 4))
+            c_tok = int(usage.get("completion_tokens") or max(1, len(content) // 4))
+            self._metrics_callback(
+                model=model,
+                prompt_tokens=p_tok,
+                completion_tokens=c_tok,
+                latency_ms=0.0,
+                ok=True,
+            )
+        return parsed
+
+    def generate_json(self, system_prompt: str, user_prompt: str) -> dict[str, str]:
+        if not self._api_key and not self._is_local_ollama:
+            if self._ollama_fallback_enabled and self._ollama_reachable():
+                return self._call_chat_completions(
+                    base_url=self._ollama_base_url,
+                    api_key="ollama-local",
+                    model=self._ollama_model,
+                    timeout=self._ollama_timeout,
+                    system_prompt=system_prompt,
+                    user_prompt=user_prompt,
+                    allow_retries=False,
+                )
+            raise RuntimeError(
+                "LLM_API_KEY is not configured and local Ollama fallback is unavailable. "
+                "Set LLM_API_KEY or start Ollama on localhost:11434."
+            )
 
         start_t = time.perf_counter()
         try:
-            with httpx.Client(timeout=self._timeout) as client:
-                response: httpx.Response | None = None
-                max_attempts = 6
-                for attempt in range(max_attempts):
-                    try:
-                        response = client.post(
-                            f"{self._base_url}/chat/completions",
-                            headers=headers,
-                            json=payload,
-                        )
-                    except (httpx.ReadTimeout, httpx.ConnectTimeout):
-                        if attempt < 1:
-                            time.sleep(3.0)
-                            continue
-                        raise
-                    if response.status_code in {429, 502, 503} and attempt < max_attempts - 1:
-                        wait_s = _retry_wait_seconds(dict(response.headers), attempt, response.status_code)
-                        time.sleep(wait_s)
-                        continue
-                    response.raise_for_status()
-                    break
-                assert response is not None
-                data = response.json()
+            return self._call_chat_completions(
+                base_url=self._base_url,
+                api_key=self._api_key or "ollama-local",
+                model=self._model,
+                timeout=self._timeout,
+                system_prompt=system_prompt,
+                user_prompt=user_prompt,
+                allow_retries=not self._is_local_ollama,
+            )
         except httpx.HTTPStatusError as exc:
+            status_code = exc.response.status_code
+            can_fallback = (
+                self._ollama_fallback_enabled
+                and not self._is_local_ollama
+                and status_code in {429, 500, 502, 503, 504}
+                and self._ollama_reachable()
+            )
+            if can_fallback:
+                return self._call_chat_completions(
+                    base_url=self._ollama_base_url,
+                    api_key="ollama-local",
+                    model=self._ollama_model,
+                    timeout=self._ollama_timeout,
+                    system_prompt=system_prompt,
+                    user_prompt=user_prompt,
+                    allow_retries=False,
+                )
             if self._metrics_callback is not None:
                 self._metrics_callback(
                     model=self._model,
@@ -173,18 +260,30 @@ class OpenAICompatibleLLMClient:
                     latency_ms=(time.perf_counter() - start_t) * 1000,
                     ok=False,
                 )
-            status_code = exc.response.status_code
             hint = ""
             if status_code == 401:
                 hint = " Check LLM_API_KEY."
             elif status_code == 413:
                 hint = " Prompt exceeded model payload limit."
             elif status_code == 429:
-                hint = " Rate limit exceeded; retry shortly."
-            raise RuntimeError(
-                f"LLM provider returned HTTP {status_code}.{hint}"
-            ) from exc
+                hint = " Rate limit exceeded; retry shortly or start local Ollama."
+            raise RuntimeError(f"LLM provider returned HTTP {status_code}.{hint}") from exc
         except httpx.HTTPError as exc:
+            can_fallback = (
+                self._ollama_fallback_enabled
+                and not self._is_local_ollama
+                and self._ollama_reachable()
+            )
+            if can_fallback:
+                return self._call_chat_completions(
+                    base_url=self._ollama_base_url,
+                    api_key="ollama-local",
+                    model=self._ollama_model,
+                    timeout=self._ollama_timeout,
+                    system_prompt=system_prompt,
+                    user_prompt=user_prompt,
+                    allow_retries=False,
+                )
             if self._metrics_callback is not None:
                 self._metrics_callback(
                     model=self._model,
@@ -195,34 +294,20 @@ class OpenAICompatibleLLMClient:
                 )
             raise RuntimeError(f"LLM provider request failed: {type(exc).__name__}") from exc
 
-        try:
-            content = data["choices"][0]["message"]["content"]
-        except (KeyError, IndexError, TypeError) as exc:
-            raise ValueError("LLM response did not contain choices[0].message.content.") from exc
-
-        if self._metrics_callback is not None:
-            usage = data.get("usage") or {}
-            p_tok = int(usage.get("prompt_tokens") or max(1, (len(system_prompt) + len(user_prompt)) // 4))
-            c_tok = int(usage.get("completion_tokens") or max(1, len(content) // 4))
-            self._metrics_callback(
-                model=self._model,
-                prompt_tokens=p_tok,
-                completion_tokens=c_tok,
-                latency_ms=(time.perf_counter() - start_t) * 1000,
-                ok=True,
-            )
-
-        return _parse_json_object(content)
-
 
 def get_llm_client(settings: Settings) -> LLMClient:
-    """Instantiate the configured LLM client."""
+    """Instantiate the configured LLM client with optional local Ollama fallback."""
     provider = settings.llm_provider.lower()
-    if provider in {"openai", "openai-compatible", "azure-openai"}:
+    if provider in {"openai", "openai-compatible", "azure-openai", "ollama"}:
         return OpenAICompatibleLLMClient(
             api_key=settings.llm_api_key,
             model=settings.llm_model,
             base_url=settings.llm_base_url,
             max_tokens=settings.llm_max_tokens,
+            timeout=settings.llm_timeout_seconds,
+            ollama_fallback_enabled=settings.ollama_fallback_enabled,
+            ollama_base_url=settings.ollama_base_url,
+            ollama_model=settings.ollama_model,
+            ollama_timeout=settings.ollama_timeout_seconds,
         )
     raise ValueError(f"Unsupported LLM_PROVIDER: {settings.llm_provider}")
