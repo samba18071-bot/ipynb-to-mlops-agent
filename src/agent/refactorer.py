@@ -6,6 +6,7 @@ from jinja2 import Environment, FileSystemLoader, select_autoescape
 
 from app.schemas import NotebookIR
 from src.agent.judge import judge_generated_project
+from src.agent.learnings import load_learnings_rules
 from src.agent.llm_client import LLMClient
 from src.agent.validator import is_safe_relative_path, validate_generated_project
 from src.ingestion.analyzer import map_frameworks_and_pins
@@ -204,7 +205,8 @@ def refactor_notebook(
     infra_files, inferred_deps = render_template_files(
         ir, app_name=app_name, deploy_targets=deploy_targets
     )
-    raw_py = llm_client.generate_json(SYSTEM_PROMPT, user_prompt)
+    sys_prompt = SYSTEM_PROMPT + load_learnings_rules()
+    raw_py = llm_client.generate_json(sys_prompt, user_prompt)
     generated_py, rejected_msgs = filter_safe_llm_files(raw_py)
     combined_files = merge_project_files(infra_files, {}, generated_py)
 

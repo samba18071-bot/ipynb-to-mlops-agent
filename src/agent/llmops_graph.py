@@ -5,6 +5,7 @@ from langgraph.graph import END, START, StateGraph
 
 from app.schemas import DiffReport, NotebookCellIR, NotebookIR
 from src.agent.debugger import debug_project_files
+from src.agent.learnings import load_learnings_rules
 from src.agent.llm_client import LLMClient
 from src.agent.llmops_judge import judge_generated_llmops_project
 from src.agent.llmops_refactorer import (
@@ -89,7 +90,8 @@ def build_llmops_graph(llm_client: LLMClient | None = None):
         binary_files: dict[str, bytes] = {}
         lower = name.lower()
         if lower.endswith(".pkl"):
-            ir, binary_files = parse_pickle_bytes(state["raw_bytes"], filename=name)
+            ir = parse_pickle_bytes(state["raw_bytes"], filename=name)
+            binary_files["models/model.pkl"] = state["raw_bytes"]
         elif lower.endswith(".zip"):
             ir, binary_files = parse_project_zip_bytes(state["raw_bytes"], filename=name)
         elif lower.endswith(".py"):
@@ -115,7 +117,7 @@ def build_llmops_graph(llm_client: LLMClient | None = None):
             "(prompt registry, guardrails, observability, and eval-gated CI/CD).\n\n"
             f"{ir.model_dump_json(indent=2)}"
         )
-        raw_llm = llm_client.generate_json(LLMOPS_SYSTEM_PROMPT, user_prompt)
+        raw_llm = llm_client.generate_json(LLMOPS_SYSTEM_PROMPT + load_learnings_rules(), user_prompt)
         llm_py, rejected = filter_safe_llmops_files(raw_llm)
         combined = merge_project_files(infra_files, {}, llm_py)
         logs = list(state.get("stage_logs", []))

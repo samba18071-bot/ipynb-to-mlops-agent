@@ -6,6 +6,7 @@ from langgraph.graph import END, START, StateGraph
 from app.schemas import DiffReport, NotebookIR
 from src.agent.debugger import debug_project_files
 from src.agent.judge import judge_generated_project
+from src.agent.learnings import load_learnings_rules
 from src.agent.llm_client import LLMClient
 from src.agent.refactorer import (
     SYSTEM_PROMPT,
@@ -123,7 +124,7 @@ def build_pipeline_graph(llm_client: LLMClient | None = None):
             app_name=state.get("app_name", "mlops-service"),
             deploy_targets=state.get("deploy_targets", ["azure"]),
         )
-        raw_py = llm_client.generate_json(SYSTEM_PROMPT, user_prompt)
+        raw_py = llm_client.generate_json(SYSTEM_PROMPT + load_learnings_rules(), user_prompt)
         generated_py, rejected = filter_safe_llm_files(raw_py)
         combined = merge_project_files(infra_files, {}, generated_py)
 
