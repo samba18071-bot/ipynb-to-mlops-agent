@@ -2450,3 +2450,49 @@ def test_poll_ci_auto_merges_and_chains_to_deployed(tmp_path: Path) -> None:
     assert rec is not None
     assert rec["status"] == "deployed"
     assert rec["ci_status"] == "passed"
+
+
+def test_refresh_ci_status_does_not_revert_deploying_to_ci_passed(tmp_path: Path) -> None:
+    from app.main import get_job_store
+    from src.packaging.job_store import JobStore
+
+    test_settings = Settings(
+        workspaces_dir=tmp_path / "workspaces",
+        jobs_db_path=tmp_path / "workspaces" / "jobs.db",
+        github_token="ghp_test_token_12345",
+        github_repo="acme/mlops-svc",
+    )
+    store = JobStore(test_settings.jobs_db_path)
+    store.create_job("dep01", "nb.ipynb", status="deploying", owner_id="local")
+    store.update_ci_state(
+        job_id="dep01",
+        status="deploying",
+        current_stage="deploy",
+        ci_status="deploying",
+        pr_number=3,
+        branch_name="mlops/job-dep01",
+        head_sha="prsha123",
+        target_repo="acme/mlops-svc",
+        ci_gate_active=False,
+    )
+
+    app.dependency_overrides[get_settings] = lambda: test_settings
+    app.dependency_overrides[get_job_store] = lambda: store
+    try:
+        with (
+            patch("app.main.get_branch_ci_status") as mock_ci,
+            TestClient(app) as client,
+        ):
+            for expected_status in ("deploying", "deployed", "deploy_failed"):
+                store.update_ci_state(
+                    job_id="dep01",
+                    status=expected_status,
+                    current_stage="deploy" if expected_status == "deploying" else expected_status,
+                    ci_status="deploying" if expected_status == "deploying" else ("passed" if expected_status == "deployed" else "failed"),
+                )
+                resp = client.get("/api/v1/pipeline/jobs/dep01/ci-status")
+                assert resp.status_code == 200
+                assert resp.json()["status"] == expected_status
+            mock_ci.assert_not_called()
+    finally:
+        app.dependency_overrides.clear()

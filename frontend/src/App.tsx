@@ -248,19 +248,30 @@ export default function App() {
   const watchCiStatus = useCallback(
     (jobId: string) => {
       stopCiPoll();
+      const finishIfDone = (data: JobStatusResponse) => {
+        if (!['awaiting_ci', 'deploying'].includes(data.status)) {
+          stopCiPoll();
+          if (data.status === 'ci_passed') notify('All GitHub Actions checks passed!', 'ok');
+          else if (data.status === 'deployed') {
+            notify('Live cloud deployment verified!', 'ok');
+            setCurrentStep(5);
+          } else if (data.status === 'ci_failed') {
+            notify('CI check failed — Auto-Debug available.', 'err');
+          } else if (data.status === 'deploy_failed') {
+            notify('Deployment workflow failed — check Actions logs.', 'err');
+          }
+          return true;
+        }
+        return false;
+      };
       ciPollRef.current = window.setInterval(async () => {
         try {
-          await apiJson(`/api/v1/pipeline/jobs/${encodeURIComponent(jobId)}/ci-status`);
-          const data = await syncJobState(jobId, false);
-          if (!['awaiting_ci', 'deploying'].includes(data.status)) {
-            stopCiPoll();
-            if (data.status === 'ci_passed') notify('All GitHub Actions checks passed!', 'ok');
-            else if (data.status === 'deployed') {
-              notify('Live cloud deployment verified!', 'ok');
-              setCurrentStep(5);
-            } else if (data.status === 'ci_failed') {
-              notify('CI check failed — Auto-Debug available.', 'err');
-            }
+          const cur = await syncJobState(jobId, false);
+          if (finishIfDone(cur)) return;
+          if (cur.status === 'awaiting_ci') {
+            await apiJson(`/api/v1/pipeline/jobs/${encodeURIComponent(jobId)}/ci-status`);
+            const next = await syncJobState(jobId, false);
+            finishIfDone(next);
           }
         } catch {
           // keep polling briefly

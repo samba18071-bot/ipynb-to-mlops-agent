@@ -2332,7 +2332,12 @@ def refresh_ci_status(
 
     token, repo, _, _, _ = _resolve_github_config(principal, settings, store=store)
     target_repo = rec.get("target_repo") or repo
-    if _has_secret(token) and target_repo and rec.get("ci_status") != "passed":
+    if (
+        _has_secret(token)
+        and target_repo
+        and rec.get("status") not in {"deploying", "deployed", "deploy_failed"}
+        and rec.get("ci_status") not in {"passed", "deploying"}
+    ):
         assert token is not None
         try:
             res = get_branch_ci_status(token, target_repo, branch_name, head_sha=rec.get("head_sha"))
