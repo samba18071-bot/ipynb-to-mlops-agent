@@ -1,7 +1,7 @@
 import json
 from pathlib import Path
 
-from jinja2 import Environment, FileSystemLoader
+from jinja2 import Environment, FileSystemLoader, select_autoescape
 
 from app.schemas import NotebookIR
 from src.agent.validator import is_safe_relative_path
@@ -104,7 +104,10 @@ def render_llmops_template_files(
     deploy_targets: list[str] | tuple[str, ...] = ("azure",),
 ) -> tuple[dict[str, str], list[str]]:
     """Render deterministic LLMOps governance, guardrail, eval, monitoring, and CI/CD templates."""
-    env = Environment(loader=FileSystemLoader(str(TEMPLATES_DIR)), autoescape=False)
+    env = Environment(
+        loader=FileSystemLoader(str(TEMPLATES_DIR)),
+        autoescape=select_autoescape(["html", "htm", "xml"]),
+    )
     req_lines = sorted(
         {
             "fastapi==0.115.5",

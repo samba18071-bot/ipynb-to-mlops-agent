@@ -2,7 +2,7 @@ import json
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from jinja2 import Environment, FileSystemLoader
+from jinja2 import Environment, FileSystemLoader, select_autoescape
 
 from app.schemas import NotebookIR
 from src.agent.judge import judge_generated_project
@@ -68,7 +68,10 @@ def render_template_files(
     deploy_targets: list[str] | tuple[str, ...] = ("azure",),
 ) -> tuple[dict[str, str], list[str]]:
     """Render deterministic infrastructure, security, and MLOps template files."""
-    env = Environment(loader=FileSystemLoader(str(TEMPLATES_DIR)), autoescape=False)
+    env = Environment(
+        loader=FileSystemLoader(str(TEMPLATES_DIR)),
+        autoescape=select_autoescape(["html", "htm", "xml"]),
+    )
 
     _, pins = map_frameworks_and_pins(ir.imports)
     req_lines = sorted(set(pins + ["pytest==8.3.4", "httpx==0.28.0"]))

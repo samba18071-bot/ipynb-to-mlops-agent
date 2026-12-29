@@ -23,7 +23,6 @@ class JobStore:
         clean_url = (database_url or "").strip()
         self._is_postgres = clean_url.startswith(("postgresql://", "postgres://"))
         self._database_url = clean_url if self._is_postgres else None
-        self._ph = "%s" if self._is_postgres else "?"
         self._psycopg: Any = None
         self._dict_row: Any = None
         if self._is_postgres:
@@ -46,24 +45,27 @@ class JobStore:
         conn.row_factory = sqlite3.Row
         return conn
 
+    def _adapt_sql(self, sql: str) -> str:
+        return sql.replace("?", "%s") if self._is_postgres else sql
+
     def _exec(self, conn: Any, sql: str, params: tuple[Any, ...] = ()) -> Any:
         if self._is_postgres:
             with conn.cursor() as cur:
-                cur.execute(sql, params)
+                cur.execute(self._adapt_sql(sql), params)
                 return cur
         return conn.execute(sql, params)
 
     def _fetchone(self, conn: Any, sql: str, params: tuple[Any, ...] = ()) -> Any:
         if self._is_postgres:
             with conn.cursor() as cur:
-                cur.execute(sql, params)
+                cur.execute(self._adapt_sql(sql), params)
                 return cur.fetchone()
         return conn.execute(sql, params).fetchone()
 
     def _fetchall(self, conn: Any, sql: str, params: tuple[Any, ...] = ()) -> list[Any]:
         if self._is_postgres:
             with conn.cursor() as cur:
-                cur.execute(sql, params)
+                cur.execute(self._adapt_sql(sql), params)
                 return list(cur.fetchall())
         return list(conn.execute(sql, params).fetchall())
 
@@ -221,42 +223,38 @@ class JobStore:
 
     def set_tenant_secret(self, tenant_id: str, kind: str, ciphertext: str) -> None:
         now = _utc_now()
-        p = self._ph
         with self._lock, self._connect() as conn:
             self._exec(
                 conn,
-                f"INSERT INTO tenant_secrets (tenant_id, kind, ciphertext, updated_at) "
-                f"VALUES ({p}, {p}, {p}, {p}) "
-                f"ON CONFLICT (tenant_id, kind) DO UPDATE SET ciphertext = EXCLUDED.ciphertext, updated_at = EXCLUDED.updated_at",
+                "INSERT INTO tenant_secrets (tenant_id, kind, ciphertext, updated_at) "
+                "VALUES (?, ?, ?, ?) "
+                "ON CONFLICT (tenant_id, kind) DO UPDATE SET ciphertext = EXCLUDED.ciphertext, updated_at = EXCLUDED.updated_at",
                 (tenant_id, kind, ciphertext, now),
             )
             conn.commit()
 
     def get_tenant_secret(self, tenant_id: str, kind: str) -> str | None:
-        p = self._ph
         with self._lock, self._connect() as conn:
             row = self._fetchone(
                 conn,
-                f"SELECT ciphertext FROM tenant_secrets WHERE tenant_id = {p} AND kind = {p}",
+                "SELECT ciphertext FROM tenant_secrets WHERE tenant_id = ? AND kind = ?",
                 (tenant_id, kind),
             )
         return str(row["ciphertext"]) if row else None
 
     def delete_tenant_secret(self, tenant_id: str, kind: str) -> None:
-        p = self._ph
         with self._lock, self._connect() as conn:
             self._exec(
                 conn,
-                f"DELETE FROM tenant_secrets WHERE tenant_id = {p} AND kind = {p}",
+                "DELETE FROM tenant_secrets WHERE tenant_id = ? AND kind = ?",
                 (tenant_id, kind),
             )
             conn.commit()
 
     def delete_job(self, job_id: str) -> bool:
         validate_job_id(job_id)
-        p = self._ph
         with self._lock, self._connect() as conn:
-            cur = self._exec(conn, f"DELETE FROM jobs WHERE job_id = {p}", (job_id,))
+            cur = self._exec(conn, "DELETE FROM jobs WHERE job_id = ?", (job_id,))
             deleted = (cur.rowcount or 0) > 0
             conn.commit()
         return deleted
@@ -264,11 +262,10 @@ class JobStore:
     def update_diff_report(self, job_id: str, diff_report: DiffReport) -> None:
         validate_job_id(job_id)
         now = _utc_now()
-        p = self._ph
         with self._lock, self._connect() as conn:
             self._exec(
                 conn,
-                f"UPDATE jobs SET diff_report_json = {p}, warnings_json = {p}, updated_at = {p} WHERE job_id = {p}",
+                "UPDATE jobs SET diff_report_json = ?, warnings_json = ?, updated_at = ? WHERE job_id = ?",
                 (diff_report.model_dump_json(), json.dumps(diff_report.warnings), now, job_id),
             )
             conn.commit()
@@ -283,33 +280,30 @@ class JobStore:
         scopes: list[str] | None = None,
     ) -> None:
         now = _utc_now()
-        p = self._ph
         scopes_str = json.dumps(scopes if scopes is not None else ["*"])
         with self._lock, self._connect() as conn:
             self._exec(
                 conn,
-                f"INSERT INTO api_keys (key_hash, tenant_id, display_name, is_admin, role, scopes_json, created_at) "
-                f"VALUES ({p}, {p}, {p}, {p}, {p}, {p}, {p})",
+                "INSERT INTO api_keys (key_hash, tenant_id, display_name, is_admin, role, scopes_json, created_at) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?)",
                 (key_hash, tenant_id, display_name, 1 if is_admin else 0, role, scopes_str, now),
             )
             conn.commit()
 
     def lookup_api_key(self, key_hash: str) -> dict[str, Any] | None:
-        p = self._ph
         with self._lock, self._connect() as conn:
             row = self._fetchone(
                 conn,
-                f"SELECT key_hash, tenant_id, display_name, is_admin, role, scopes_json, created_at FROM api_keys WHERE key_hash = {p}",
+                "SELECT key_hash, tenant_id, display_name, is_admin, role, scopes_json, created_at FROM api_keys WHERE key_hash = ?",
                 (key_hash,),
             )
         return dict(row) if row else None
 
     def list_api_keys(self, tenant_id: str) -> list[dict[str, Any]]:
-        p = self._ph
         with self._lock, self._connect() as conn:
             rows = self._fetchall(
                 conn,
-                f"SELECT key_hash, display_name, is_admin, role, scopes_json, created_at FROM api_keys WHERE tenant_id = {p} ORDER BY created_at DESC",
+                "SELECT key_hash, display_name, is_admin, role, scopes_json, created_at FROM api_keys WHERE tenant_id = ? ORDER BY created_at DESC",
                 (tenant_id,),
             )
         out: list[dict[str, Any]] = []
@@ -328,11 +322,10 @@ class JobStore:
         return out
 
     def revoke_api_key(self, tenant_id: str, key_id_prefix: str) -> bool:
-        p = self._ph
         with self._lock, self._connect() as conn:
             cur = self._exec(
                 conn,
-                f"DELETE FROM api_keys WHERE tenant_id = {p} AND (key_hash = {p} OR key_hash LIKE {p})",
+                "DELETE FROM api_keys WHERE tenant_id = ? AND (key_hash = ? OR key_hash LIKE ?)",
                 (tenant_id, key_id_prefix, f"{key_id_prefix}%"),
             )
             deleted = (cur.rowcount or 0) > 0
@@ -351,30 +344,28 @@ class JobStore:
         metadata: dict[str, Any] | None = None,
     ) -> None:
         now = _utc_now()
-        p = self._ph
         with self._lock, self._connect() as conn:
             self._exec(
                 conn,
-                f"INSERT INTO audit_logs (event_id, tenant_id, actor, action, resource, status, request_id, metadata_json, created_at) "
-                f"VALUES ({p}, {p}, {p}, {p}, {p}, {p}, {p}, {p}, {p})",
+                "INSERT INTO audit_logs (event_id, tenant_id, actor, action, resource, status, request_id, metadata_json, created_at) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
                 (event_id, tenant_id, actor, action, resource, status, request_id, json.dumps(metadata or {}), now),
             )
             conn.commit()
 
     def list_audit_events(self, tenant_id: str | None = None, limit: int = 100) -> list[dict[str, Any]]:
         safe_limit = max(1, min(limit, 500))
-        p = self._ph
         with self._lock, self._connect() as conn:
             if tenant_id is not None:
                 rows = self._fetchall(
                     conn,
-                    f"SELECT * FROM audit_logs WHERE tenant_id = {p} ORDER BY created_at DESC LIMIT {p}",
+                    "SELECT * FROM audit_logs WHERE tenant_id = ? ORDER BY created_at DESC LIMIT ?",
                     (tenant_id, safe_limit),
                 )
             else:
                 rows = self._fetchall(
                     conn,
-                    f"SELECT * FROM audit_logs ORDER BY created_at DESC LIMIT {p}",
+                    "SELECT * FROM audit_logs ORDER BY created_at DESC LIMIT ?",
                     (safe_limit,),
                 )
         return [
@@ -393,11 +384,10 @@ class JobStore:
         ]
 
     def get_tenant_plan(self, tenant_id: str, default_plan: str = "free") -> dict[str, Any]:
-        p = self._ph
         with self._lock, self._connect() as conn:
             row = self._fetchone(
                 conn,
-                f"SELECT tenant_id, plan, stripe_customer_id, updated_at FROM tenant_plans WHERE tenant_id = {p}",
+                "SELECT tenant_id, plan, stripe_customer_id, updated_at FROM tenant_plans WHERE tenant_id = ?",
                 (tenant_id,),
             )
         if row:
@@ -406,54 +396,50 @@ class JobStore:
 
     def set_tenant_plan(self, tenant_id: str, plan: str, stripe_customer_id: str | None = None) -> None:
         now = _utc_now()
-        p = self._ph
         with self._lock, self._connect() as conn:
             self._exec(
                 conn,
-                f"INSERT INTO tenant_plans (tenant_id, plan, stripe_customer_id, updated_at) "
-                f"VALUES ({p}, {p}, {p}, {p}) "
-                f"ON CONFLICT (tenant_id) DO UPDATE SET plan = EXCLUDED.plan, "
-                f"stripe_customer_id = COALESCE(EXCLUDED.stripe_customer_id, tenant_plans.stripe_customer_id), "
-                f"updated_at = EXCLUDED.updated_at",
+                "INSERT INTO tenant_plans (tenant_id, plan, stripe_customer_id, updated_at) "
+                "VALUES (?, ?, ?, ?) "
+                "ON CONFLICT (tenant_id) DO UPDATE SET plan = EXCLUDED.plan, "
+                "stripe_customer_id = COALESCE(EXCLUDED.stripe_customer_id, tenant_plans.stripe_customer_id), "
+                "updated_at = EXCLUDED.updated_at",
                 (tenant_id, plan, stripe_customer_id, now),
             )
             conn.commit()
 
     def increment_usage(self, tenant_id: str, metric: str, period_ym: str, amount: int = 1) -> int:
-        p = self._ph
         with self._lock, self._connect() as conn:
             self._exec(
                 conn,
-                f"INSERT INTO usage_events (tenant_id, metric, period_ym, count) "
-                f"VALUES ({p}, {p}, {p}, {p}) "
-                f"ON CONFLICT (tenant_id, metric, period_ym) DO UPDATE SET count = usage_events.count + EXCLUDED.count",
+                "INSERT INTO usage_events (tenant_id, metric, period_ym, count) "
+                "VALUES (?, ?, ?, ?) "
+                "ON CONFLICT (tenant_id, metric, period_ym) DO UPDATE SET count = usage_events.count + EXCLUDED.count",
                 (tenant_id, metric, period_ym, amount),
             )
             row = self._fetchone(
                 conn,
-                f"SELECT count FROM usage_events WHERE tenant_id = {p} AND metric = {p} AND period_ym = {p}",
+                "SELECT count FROM usage_events WHERE tenant_id = ? AND metric = ? AND period_ym = ?",
                 (tenant_id, metric, period_ym),
             )
             conn.commit()
         return int(row["count"]) if row else amount
 
     def get_usage_summary(self, tenant_id: str, period_ym: str) -> dict[str, int]:
-        p = self._ph
         with self._lock, self._connect() as conn:
             rows = self._fetchall(
                 conn,
-                f"SELECT metric, count FROM usage_events WHERE tenant_id = {p} AND period_ym = {p}",
+                "SELECT metric, count FROM usage_events WHERE tenant_id = ? AND period_ym = ?",
                 (tenant_id, period_ym),
             )
         return {str(r["metric"]): int(r["count"]) for r in rows}
 
     def purge_expired_jobs(self, cutoff_iso: str) -> list[str]:
-        p = self._ph
         with self._lock, self._connect() as conn:
-            rows = self._fetchall(conn, f"SELECT job_id FROM jobs WHERE updated_at < {p}", (cutoff_iso,))
+            rows = self._fetchall(conn, "SELECT job_id FROM jobs WHERE updated_at < ?", (cutoff_iso,))
             ids = [str(r["job_id"]) for r in rows]
             if ids:
-                self._exec(conn, f"DELETE FROM jobs WHERE updated_at < {p}", (cutoff_iso,))
+                self._exec(conn, "DELETE FROM jobs WHERE updated_at < ?", (cutoff_iso,))
             conn.commit()
         return ids
 
@@ -467,13 +453,12 @@ class JobStore:
     ) -> None:
         validate_job_id(job_id)
         now = _utc_now()
-        p = self._ph
         with self._lock, self._connect() as conn:
             self._exec(
                 conn,
-                f"INSERT INTO jobs (job_id, notebook_name, status, current_stage, "
-                f"stage_logs_json, warnings_json, generated_files_json, owner_id, pipeline_mode, created_at, updated_at) "
-                f"VALUES ({p}, {p}, {p}, {p}, '[]', '[]', '[]', {p}, {p}, {p}, {p})",
+                "INSERT INTO jobs (job_id, notebook_name, status, current_stage, "
+                "stage_logs_json, warnings_json, generated_files_json, owner_id, pipeline_mode, created_at, updated_at) "
+                "VALUES (?, ?, ?, ?, '[]', '[]', '[]', ?, ?, ?, ?)",
                 (job_id, notebook_name, status, status, owner_id, pipeline_mode, now, now),
             )
             conn.commit()
@@ -488,20 +473,19 @@ class JobStore:
     ) -> None:
         validate_job_id(job_id)
         now = _utc_now()
-        p = self._ph
         with self._lock, self._connect() as conn:
             if warnings is not None:
                 self._exec(
                     conn,
-                    f"UPDATE jobs SET status = {p}, current_stage = {p}, stage_logs_json = {p}, "
-                    f"warnings_json = {p}, updated_at = {p} WHERE job_id = {p}",
+                    "UPDATE jobs SET status = ?, current_stage = ?, stage_logs_json = ?, "
+                    "warnings_json = ?, updated_at = ? WHERE job_id = ?",
                     (status, stage, json.dumps(stage_logs), json.dumps(warnings), now, job_id),
                 )
             else:
                 self._exec(
                     conn,
-                    f"UPDATE jobs SET status = {p}, current_stage = {p}, stage_logs_json = {p}, "
-                    f"updated_at = {p} WHERE job_id = {p}",
+                    "UPDATE jobs SET status = ?, current_stage = ?, stage_logs_json = ?, "
+                    "updated_at = ? WHERE job_id = ?",
                     (status, stage, json.dumps(stage_logs), now, job_id),
                 )
             conn.commit()
@@ -516,13 +500,12 @@ class JobStore:
     ) -> None:
         validate_job_id(job_id)
         now = _utc_now()
-        p = self._ph
         with self._lock, self._connect() as conn:
             self._exec(
                 conn,
-                f"UPDATE jobs SET status = {p}, current_stage = 'done', stage_logs_json = {p}, "
-                f"warnings_json = {p}, generated_files_json = {p}, diff_report_json = {p}, "
-                f"error = NULL, updated_at = {p} WHERE job_id = {p}",
+                "UPDATE jobs SET status = ?, current_stage = 'done', stage_logs_json = ?, "
+                "warnings_json = ?, generated_files_json = ?, diff_report_json = ?, "
+                "error = NULL, updated_at = ? WHERE job_id = ?",
                 (
                     status,
                     json.dumps(stage_logs),
@@ -538,20 +521,19 @@ class JobStore:
     def fail_job(self, job_id: str, error: str, stage_logs: list[str] | None = None) -> None:
         validate_job_id(job_id)
         now = _utc_now()
-        p = self._ph
         with self._lock, self._connect() as conn:
             if stage_logs is not None:
                 self._exec(
                     conn,
-                    f"UPDATE jobs SET status = 'failed', current_stage = 'failed', "
-                    f"stage_logs_json = {p}, error = {p}, updated_at = {p} WHERE job_id = {p}",
+                    "UPDATE jobs SET status = 'failed', current_stage = 'failed', "
+                    "stage_logs_json = ?, error = ?, updated_at = ? WHERE job_id = ?",
                     (json.dumps(stage_logs), error[:500], now, job_id),
                 )
             else:
                 self._exec(
                     conn,
-                    f"UPDATE jobs SET status = 'failed', current_stage = 'failed', "
-                    f"error = {p}, updated_at = {p} WHERE job_id = {p}",
+                    "UPDATE jobs SET status = 'failed', current_stage = 'failed', "
+                    "error = ?, updated_at = ? WHERE job_id = ?",
                     (error[:500], now, job_id),
                 )
             conn.commit()
@@ -568,15 +550,14 @@ class JobStore:
     ) -> None:
         validate_job_id(job_id)
         now = _utc_now()
-        p = self._ph
         conflict_sql = (
-            f"INSERT INTO jobs (job_id, notebook_name, status, current_stage, stage_logs_json, "
-            f"warnings_json, generated_files_json, diff_report_json, owner_id, created_at, updated_at) "
-            f"VALUES ({p}, {p}, {p}, 'done', {p}, {p}, {p}, {p}, {p}, {p}, {p}) ON CONFLICT (job_id) DO NOTHING"
+            "INSERT INTO jobs (job_id, notebook_name, status, current_stage, stage_logs_json, "
+            "warnings_json, generated_files_json, diff_report_json, owner_id, created_at, updated_at) "
+            "VALUES (?, ?, ?, 'done', ?, ?, ?, ?, ?, ?, ?) ON CONFLICT (job_id) DO NOTHING"
             if self._is_postgres
-            else f"INSERT OR IGNORE INTO jobs (job_id, notebook_name, status, current_stage, stage_logs_json, "
-            f"warnings_json, generated_files_json, diff_report_json, owner_id, created_at, updated_at) "
-            f"VALUES ({p}, {p}, {p}, 'done', {p}, {p}, {p}, {p}, {p}, {p}, {p})"
+            else "INSERT OR IGNORE INTO jobs (job_id, notebook_name, status, current_stage, stage_logs_json, "
+            "warnings_json, generated_files_json, diff_report_json, owner_id, created_at, updated_at) "
+            "VALUES (?, ?, ?, 'done', ?, ?, ?, ?, ?, ?, ?)"
         )
         with self._lock, self._connect() as conn:
             self._exec(
@@ -614,9 +595,8 @@ class JobStore:
     ) -> None:
         validate_job_id(job_id)
         now = _utc_now()
-        p = self._ph
         with self._lock, self._connect() as conn:
-            row = self._fetchone(conn, f"SELECT * FROM jobs WHERE job_id = {p}", (job_id,))
+            row = self._fetchone(conn, "SELECT * FROM jobs WHERE job_id = ?", (job_id,))
             if row is None:
                 return
             logs = json.loads(row["stage_logs_json"])
@@ -624,12 +604,12 @@ class JobStore:
                 logs.append(append_log)
             self._exec(
                 conn,
-                f"UPDATE jobs SET status = {p}, current_stage = {p}, stage_logs_json = {p}, "
-                f"pr_url = COALESCE({p}, pr_url), pr_number = COALESCE({p}, pr_number), "
-                f"branch_name = COALESCE({p}, branch_name), head_sha = COALESCE({p}, head_sha), "
-                f"ci_status = {p}, ci_summary_json = COALESCE({p}, ci_summary_json), "
-                f"ci_run_url = COALESCE({p}, ci_run_url), ci_gate_active = COALESCE({p}, ci_gate_active), "
-                f"updated_at = {p} WHERE job_id = {p}",
+                "UPDATE jobs SET status = ?, current_stage = ?, stage_logs_json = ?, "
+                "pr_url = COALESCE(?, pr_url), pr_number = COALESCE(?, pr_number), "
+                "branch_name = COALESCE(?, branch_name), head_sha = COALESCE(?, head_sha), "
+                "ci_status = ?, ci_summary_json = COALESCE(?, ci_summary_json), "
+                "ci_run_url = COALESCE(?, ci_run_url), ci_gate_active = COALESCE(?, ci_gate_active), "
+                "updated_at = ? WHERE job_id = ?",
                 (
                     status,
                     current_stage,
@@ -678,25 +658,23 @@ class JobStore:
 
     def get_job(self, job_id: str) -> dict[str, Any] | None:
         validate_job_id(job_id)
-        p = self._ph
         with self._lock, self._connect() as conn:
-            row = self._fetchone(conn, f"SELECT * FROM jobs WHERE job_id = {p}", (job_id,))
+            row = self._fetchone(conn, "SELECT * FROM jobs WHERE job_id = ?", (job_id,))
         return self._row_to_dict(row) if row else None
 
     def list_jobs(self, limit: int = 50, owner_id: str | None = None) -> list[dict[str, Any]]:
         safe_limit = max(1, min(limit, 200))
-        p = self._ph
         with self._lock, self._connect() as conn:
             if owner_id is not None:
                 rows = self._fetchall(
                     conn,
-                    f"SELECT * FROM jobs WHERE owner_id = {p} ORDER BY updated_at DESC LIMIT {p}",
+                    "SELECT * FROM jobs WHERE owner_id = ? ORDER BY updated_at DESC LIMIT ?",
                     (owner_id, safe_limit),
                 )
             else:
                 rows = self._fetchall(
                     conn,
-                    f"SELECT * FROM jobs ORDER BY updated_at DESC LIMIT {p}",
+                    "SELECT * FROM jobs ORDER BY updated_at DESC LIMIT ?",
                     (safe_limit,),
                 )
         return [self._row_to_dict(r) for r in rows]

@@ -31,7 +31,7 @@ def build_sandbox_command(
         "--network=none",
         "--read-only",
         "--tmpfs",
-        "/tmp:rw,noexec,nosuid,size=128m",
+        "/tmp:rw,noexec,nosuid,size=128m",  # nosec B108 - isolated container tmpfs mount, not host /tmp
         "--memory=512m",
         "--cpus=1",
         "--pids-limit=128",
